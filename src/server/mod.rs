@@ -15,7 +15,7 @@ pub use static_files::StaticFileHandler;
 
 use crate::cache::CacheManager;
 use crate::config::Config;
-use crate::php::PhpPool;
+use crate::php::{ConnectionInfo, PhpPool};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -288,7 +288,7 @@ async fn handle_request(
     cache: Arc<CacheManager>,
     warmer: Arc<CacheWarmer>,
     php_pool: Arc<PhpPool>,
-    _is_https: bool,
+    is_https: bool,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -297,7 +297,8 @@ async fn handle_request(
     debug!("{} {} from {}", method, uri, remote_addr);
 
     // Create request handler
-    let handler = RequestHandler::new(config, cache, warmer, php_pool);
+    let conn = ConnectionInfo::new(remote_addr, is_https);
+    let handler = RequestHandler::new(config, cache, warmer, php_pool, conn);
 
     // Handle the request
     let response = match handler.handle(req).await {
