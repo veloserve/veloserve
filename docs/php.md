@@ -223,15 +223,31 @@ VeloServe sets all standard CGI environment variables:
 | `CONTENT_LENGTH` | Request body length | `1234` |
 | `HTTP_HOST` | Host header | `example.com` |
 | `HTTP_*` | All HTTP headers | Prefixed with `HTTP_` |
-| `REMOTE_ADDR` | Client IP | `192.168.1.1` |
-| `REMOTE_PORT` | Client port | `54321` |
+| `REMOTE_ADDR` | Client IP of the TCP peer | `192.168.1.1` |
+| `REMOTE_PORT` | Client port of the TCP peer | `54321` |
 | `SERVER_NAME` | Server hostname | `example.com` |
-| `SERVER_PORT` | Server port | `80` |
+| `SERVER_PORT` | Port from the `Host` header, else `443` on HTTPS and `80` on HTTP | `80` |
 | `SERVER_PROTOCOL` | Protocol version | `HTTP/1.1` |
-| `HTTPS` | Is HTTPS | `on` or `off` |
+| `HTTPS` | `on` when the request arrived on the HTTPS listener | `on` or `off` |
 | `GATEWAY_INTERFACE` | CGI version | `CGI/1.1` |
 | `SERVER_SOFTWARE` | Server name | `VeloServe/1.0.5` |
 | `REDIRECT_STATUS` | Required by PHP-CGI | `200` |
+
+### Running behind a proxy or load balancer
+
+`REMOTE_ADDR`, `REMOTE_PORT` and `HTTPS` always describe the TCP connection
+VeloServe accepted. Forwarding headers — `X-Forwarded-For`,
+`X-Forwarded-Proto`, `X-Real-IP` — are **not** honoured: VeloServe has no
+trusted-proxy configuration, so honouring them would let any client pick its own
+`REMOTE_ADDR` and defeat every IP-based rate limit, lockout and allowlist behind
+it.
+
+Those headers do still reach PHP as the usual `HTTP_X_FORWARDED_FOR`,
+`HTTP_X_FORWARDED_PROTO` and `HTTP_X_REAL_IP` variables, so an application that
+knows it sits behind a proxy it controls can apply its own trust policy. If you
+terminate TLS at a proxy in front of VeloServe, the PHP application must read
+`HTTP_X_FORWARDED_PROTO` itself (in WordPress, by setting `$_SERVER['HTTPS']` in
+`wp-config.php`) — `HTTPS` will report the VeloServe-facing connection.
 
 ## Clean URLs / PATH_INFO
 

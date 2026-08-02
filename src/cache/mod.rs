@@ -1027,20 +1027,28 @@ pub fn build_page_cache_key(host: &str, path_and_query: &str) -> String {
 }
 
 /// Build scoped cache key that avoids collisions across app/site/store/variant dimensions.
+///
+/// `is_https` scopes the key by scheme. PHP output depends on it — WordPress
+/// builds `http://` or `https://` URLs from `$_SERVER['HTTPS']` — so an entry
+/// rendered for a plain-HTTP request must not be served to a TLS client.
+/// The scheme is appended after the `page:<host>:<path>` prefix that
+/// `purge_by_prefix` matches on, so invalidation still reaches both schemes.
 pub fn build_page_cache_key_scoped(
     host: &str,
     site: Option<&str>,
     store: Option<&str>,
     variant: Option<&str>,
     path_and_query: &str,
+    is_https: bool,
 ) -> String {
     let base = build_page_cache_key(host, path_and_query);
     let site = normalize_cache_key_part(site.unwrap_or(host));
     let store = normalize_cache_key_part(store.unwrap_or("default"));
     let variant = normalize_cache_key_part(variant.unwrap_or("default"));
+    let scheme = if is_https { "https" } else { "http" };
     normalize_cache_key(&format!(
-        "{}:site:{}:store:{}:variant:{}",
-        base, site, store, variant
+        "{}:site:{}:store:{}:variant:{}:scheme:{}",
+        base, site, store, variant, scheme
     ))
 }
 
@@ -1153,10 +1161,24 @@ mod tests {
                 Some("site-a"),
                 Some("store-en"),
                 Some("mobile"),
-                "/catalog/a.html"
+                "/catalog/a.html",
+                false
             ),
-            "page:example.com:/catalog/a.html:site:site-a:store:store-en:variant:mobile"
+            "page:example.com:/catalog/a.html:site:site-a:store:store-en:variant:mobile:scheme:http"
         );
+    }
+
+    #[test]
+    fn test_build_page_cache_key_scoped_separates_schemes() {
+        let plain = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        let tls = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", true);
+
+        assert_ne!(plain, tls);
+        // Both stay under the prefix `purge_by_prefix` matches on, so a purge of
+        // the page reaches the HTTP and HTTPS renderings alike.
+        let prefix = build_page_cache_key("example.com", "/a.html");
+        assert!(plain.starts_with(&prefix));
+        assert!(tls.starts_with(&prefix));
     }
 
     #[test]

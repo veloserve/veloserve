@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### VeloServe server
+
+- Fixed `HTTPS` and `REMOTE_ADDR` in the PHP environment: every request used to
+  get `HTTPS=off` and `REMOTE_ADDR=127.0.0.1` regardless of the actual
+  connection. `HTTPS` is now `on` for requests accepted on the HTTPS listener,
+  and `REMOTE_ADDR` / `REMOTE_PORT` carry the real peer address and port
+  (IPv4-mapped IPv6 peers are reported as plain IPv4). This unbreaks WordPress
+  `is_ssl()` behind VeloServe TLS and gives security plugins the real client IP.
+- `SERVER_PORT` now falls back to `443` instead of `80` on HTTPS when the `Host`
+  header carries no explicit port.
+- Page cache keys are now scoped by scheme, so an entry rendered for a plain
+  HTTP request is no longer served to a TLS client (PHP output depends on
+  `HTTPS` now that it is accurate). Existing cache entries miss once after
+  upgrade; prefix-based invalidation still reaches both schemes.
+- Documented that `X-Forwarded-For` / `X-Forwarded-Proto` are deliberately not
+  honoured, since VeloServe has no trusted-proxy configuration.
+
 ## 1.0.6 - 2026-03-08
 
 Fixes for WHM plugin visibility, API token creation, and WordPress plugin registration so Plugin + VeloServe work end-to-end on cPanel.

@@ -6,7 +6,7 @@
 use crate::cache::{build_page_cache_key, build_page_cache_key_scoped, CacheManager};
 use crate::config::Config;
 use crate::php::sapi::PhpResponse;
-use crate::php::PhpPool;
+use crate::php::{ConnectionInfo, PhpPool};
 use crate::server::cache_warmer::{CacheWarmer, WarmRequestPayload};
 use crate::server::static_files::StaticFileHandler;
 
@@ -41,6 +41,8 @@ pub struct RequestHandler {
     warmer: Arc<CacheWarmer>,
     php_pool: Arc<PhpPool>,
     static_handler: StaticFileHandler,
+    /// Connection the request being handled arrived on
+    conn: ConnectionInfo,
 }
 
 /// Result of resolving a PHP script path
@@ -163,6 +165,7 @@ impl RequestHandler {
         cache: Arc<CacheManager>,
         warmer: Arc<CacheWarmer>,
         php_pool: Arc<PhpPool>,
+        conn: ConnectionInfo,
     ) -> Self {
         let static_handler = StaticFileHandler::new();
 
@@ -172,6 +175,7 @@ impl RequestHandler {
             warmer,
             php_pool,
             static_handler,
+            conn,
         }
     }
 
@@ -425,6 +429,7 @@ impl RequestHandler {
                     script_name,
                     path_info,
                     &body,
+                    &self.conn,
                 )
                 .await
             {
@@ -445,6 +450,7 @@ impl RequestHandler {
                     script_name,
                     path_info,
                     &body,
+                    &self.conn,
                 )
                 .await
             {
@@ -1080,6 +1086,7 @@ impl RequestHandler {
             self.cache_store(req).as_deref(),
             self.cache_variant(req).as_deref(),
             path,
+            self.conn.is_https,
         )
     }
 
