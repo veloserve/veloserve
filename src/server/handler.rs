@@ -243,7 +243,12 @@ impl RequestHandler {
         // === NGINX/APACHE-STYLE REQUEST PROCESSING ===
 
         // Step 1: Try the exact URI as a file
-        let file_path = self.resolve_path(&doc_root, &path);
+        let Some(file_path) = self.resolve_path(&doc_root, &path) else {
+            let response = self.forbidden("Path is outside the document root")?;
+            return self
+                .finalize_response(response, cache_context.as_ref(), &method)
+                .await;
+        };
 
         if file_path.is_file() {
             // Exact file exists
@@ -369,7 +374,9 @@ impl RequestHandler {
 
             // Check if this accumulated path is a PHP file
             if part.ends_with(".php") || part.contains(".php") {
-                let script_path = self.resolve_path(doc_root, &accumulated_path);
+                // Bail out of PATH_INFO resolution entirely rather than trying
+                // a longer prefix of the same untrusted path.
+                let script_path = self.resolve_path(doc_root, &accumulated_path)?;
                 if script_path.is_file() && self.is_php_file(&script_path) {
                     // Found a PHP file - rest is PATH_INFO
                     let path_info = if i + 1 < parts.len() {
@@ -1044,21 +1051,22 @@ impl RequestHandler {
         (PathBuf::from("/var/www/html"), None)
     }
 
-    /// Resolve path to file system path (with security checks)
-    fn resolve_path(&self, doc_root: &Path, path: &str) -> PathBuf {
-        let clean_path = path.trim_start_matches('/');
-        let decoded = percent_encoding::percent_decode_str(clean_path)
-            .decode_utf8_lossy()
-            .to_string();
+    /// Resolve a request path to a file system path inside `doc_root`.
+    ///
+    /// Returns `None` when the request cannot be mapped into the document root,
+    /// in which case the caller must not serve or execute anything.
+    fn resolve_path(&self, doc_root: &Path, path: &str) -> Option<PathBuf> {
+        let resolved = doc_root.join(normalize_request_path(path));
 
-        // Security: prevent directory traversal
-        let path = PathBuf::from(&decoded);
-        let normalized: PathBuf = path
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::ParentDir))
-            .collect();
-
-        doc_root.join(normalized)
+        if is_within_doc_root(doc_root, &resolved) {
+            Some(resolved)
+        } else {
+            warn!(
+                "Refusing request escaping document root: uri={}, doc_root={:?}",
+                path, doc_root
+            );
+            None
+        }
     }
 
     /// Generate cache key for request
@@ -1606,6 +1614,49 @@ impl RequestHandler {
     }
 }
 
+/// Percent-decode a request path and reduce it to a relative path that cannot
+/// escape the document root it is joined onto.
+///
+/// Only `Component::Normal` segments survive. That drops `..` (traversal), `.`,
+/// and — the part that matters most — a root component, because `Path::join`
+/// with an absolute path throws the document root away entirely. Decoding
+/// happens before normalization, so `%2f` and `%2e%2e` are treated exactly like
+/// a literal `/` and `..`.
+fn normalize_request_path(path: &str) -> PathBuf {
+    let decoded = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .to_string();
+
+    PathBuf::from(&decoded)
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Verify that a resolved path really lives inside `doc_root` on disk.
+///
+/// `normalize_request_path` already guarantees containment lexically;
+/// canonicalizing covers the one case it cannot see, a symlink under the
+/// document root pointing out of it — on shared hosting, at another tenant.
+fn is_within_doc_root(doc_root: &Path, resolved: &Path) -> bool {
+    let real_target = match std::fs::canonicalize(resolved) {
+        Ok(target) => target,
+        // Nothing on disk to serve or execute, so there is nothing to leak;
+        // the lexical normalization above is all this path needs.
+        Err(_) => return true,
+    };
+
+    match std::fs::canonicalize(doc_root) {
+        Ok(real_root) => real_target.starts_with(&real_root),
+        // The document root itself cannot be resolved - refuse rather than
+        // guess at what the target is relative to.
+        Err(_) => false,
+    }
+}
+
 fn normalize_domain(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -1687,4 +1738,109 @@ fn now_epoch_secs() -> u64 {
 
 fn generate_request_id() -> String {
     format!("inv-{}", now_epoch_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_within_doc_root, normalize_request_path};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn normalizes_ordinary_paths() {
+        assert_eq!(
+            normalize_request_path("/index.html"),
+            PathBuf::from("index.html")
+        );
+        assert_eq!(
+            normalize_request_path("/blog/post/index.php"),
+            PathBuf::from("blog/post/index.php")
+        );
+        assert_eq!(
+            normalize_request_path("/my%20file.txt"),
+            PathBuf::from("my file.txt")
+        );
+        assert_eq!(normalize_request_path("/"), PathBuf::new());
+    }
+
+    #[test]
+    fn strips_traversal_segments() {
+        assert_eq!(
+            normalize_request_path("/../../etc/passwd"),
+            PathBuf::from("etc/passwd")
+        );
+        assert_eq!(
+            normalize_request_path("/a/../../b/./c"),
+            PathBuf::from("a/b/c")
+        );
+        assert_eq!(
+            normalize_request_path("/%2e%2e/%2e%2e/etc/passwd"),
+            PathBuf::from("etc/passwd")
+        );
+    }
+
+    /// The regression this whole change exists for: an encoded separator used
+    /// to survive the leading-slash trim, decode into a root component, and
+    /// make `Path::join` discard the document root.
+    #[test]
+    fn encoded_separators_cannot_produce_an_absolute_path() {
+        let doc_root = Path::new("/home/alice/public_html");
+
+        for uri in [
+            "/%2Fetc%2Fpasswd",
+            "/%2fhome%2fbob%2fpublic_html%2fwp-config.php",
+            "//etc/passwd",
+        ] {
+            let normalized = normalize_request_path(uri);
+            assert!(
+                normalized.is_relative(),
+                "{} normalized to an absolute path: {:?}",
+                uri,
+                normalized
+            );
+            assert!(
+                doc_root.join(&normalized).starts_with(doc_root),
+                "{} escaped the document root",
+                uri
+            );
+        }
+    }
+
+    #[test]
+    fn containment_allows_files_under_the_doc_root() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+        let nested = doc_root.path().join("assets");
+        std::fs::create_dir(&nested).expect("create nested dir");
+        std::fs::write(nested.join("app.css"), "body{}").expect("write file");
+
+        assert!(is_within_doc_root(doc_root.path(), doc_root.path()));
+        assert!(is_within_doc_root(doc_root.path(), &nested.join("app.css")));
+    }
+
+    #[test]
+    fn containment_allows_paths_that_do_not_exist() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+
+        // A 404 is the caller's job; nothing is on disk to leak here.
+        assert!(is_within_doc_root(
+            doc_root.path(),
+            &doc_root.path().join("missing.html")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn containment_rejects_symlinks_leaving_the_doc_root() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+        let outside = tempfile::tempdir().expect("create outside dir");
+        std::fs::write(outside.path().join("wp-config.php"), "<?php $pw = 'x';")
+            .expect("write secret");
+
+        let link = doc_root.path().join("escape");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("create symlink");
+
+        assert!(!is_within_doc_root(
+            doc_root.path(),
+            &link.join("wp-config.php")
+        ));
+    }
 }
