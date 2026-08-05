@@ -6,6 +6,9 @@ VeloServe provides a Magento-compatible invalidation contract at:
 
 ## Request Validation Rules
 
+- `Authorization: Bearer <token>` must carry the server's API token
+  (`[api] tokens` or `VELOSERVE_API_TOKEN`). Without a configured token the
+  endpoint answers `503`; with a missing or wrong one, `401`.
 - Method must be `POST`
 - `Content-Type` must be `application/json`
 - Unknown custom `x-*` headers are rejected
