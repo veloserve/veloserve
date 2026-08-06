@@ -114,6 +114,11 @@ The `exclude` list supports exact matches and prefix rules with `*`.
 - Skips requests with auth/session cookies (WordPress/PHP session style cookies)
 - Skips responses with `Set-Cookie`, `Cache-Control: private`, or `Cache-Control: no-store`
 - Adds `X-Cache: HIT` or `X-Cache: MISS` response headers
+- Stores the response headers the application set alongside the body and replays
+  them on a hit, so headers like `Cache-Control`, `X-Frame-Options` and
+  `X-Content-Type-Options` are identical on a hit and a miss. Hop-by-hop headers,
+  `Set-Cookie` and the headers VeloServe generates per response (`Server`,
+  `X-Powered-By`, `X-Cache`, `Date`, `Content-Length`) are not stored
 
 ## Cache Management API
 

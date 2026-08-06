@@ -24,6 +24,9 @@ use tracing::{debug, info, warn};
 struct CacheEntry {
     data: Vec<u8>,
     content_type: String,
+    /// Response headers replayed verbatim on a hit. The writer is responsible
+    /// for stripping hop-by-hop and per-response headers before storing them.
+    headers: Vec<(String, String)>,
     tags: Vec<String>,
     created_at_epoch_secs: u64,
     ttl: Duration,
@@ -34,6 +37,7 @@ impl CacheEntry {
     fn new(
         data: Vec<u8>,
         content_type: String,
+        headers: Vec<(String, String)>,
         tags: Vec<String>,
         ttl: Duration,
         stale_after: Duration,
@@ -41,6 +45,7 @@ impl CacheEntry {
         Self {
             data,
             content_type,
+            headers,
             tags,
             created_at_epoch_secs: now_epoch_secs(),
             ttl,
@@ -52,6 +57,7 @@ impl CacheEntry {
         Self {
             data: persisted.data,
             content_type: persisted.content_type,
+            headers: persisted.headers,
             tags: persisted.tags,
             created_at_epoch_secs: persisted.created_at_epoch_secs,
             ttl: Duration::from_secs(persisted.ttl_seconds),
@@ -68,6 +74,7 @@ impl CacheEntry {
             created_at_epoch_secs: self.created_at_epoch_secs,
             ttl_seconds: self.ttl.as_secs(),
             stale_after_seconds: self.stale_after.as_secs(),
+            headers: self.headers.clone(),
         }
     }
 
@@ -82,6 +89,16 @@ impl CacheEntry {
     fn is_stale(&self) -> bool {
         self.age_seconds() > self.stale_after.as_secs()
     }
+}
+
+/// A cache hit: the stored body plus everything needed to rebuild the response
+/// the application produced when the entry was written.
+#[derive(Debug, Clone)]
+pub struct CachedResponse {
+    pub data: Vec<u8>,
+    pub content_type: String,
+    /// Extra response headers to replay, already filtered by the writer.
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,7 +141,7 @@ struct CacheStats {
     size_bytes: AtomicU64,
 }
 
-const REDIS_ENTRY_VERSION: u8 = 1;
+const REDIS_ENTRY_VERSION: u8 = 2;
 const REDIS_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
 const REDIS_RETRY_ATTEMPTS: u32 = 2;
 const REDIS_TAG_INDEX_TTL_GRACE_SECS: u64 = 300;
@@ -139,6 +156,9 @@ struct RedisPersistedEntry {
     stale_after_seconds: u64,
     compressed: bool,
     data: Vec<u8>,
+    /// Appended last for the same reason as `PersistedEntry::headers`: a v1
+    /// payload ends after `data` and fails here instead of mis-parsing.
+    headers: Vec<(String, String)>,
 }
 
 trait PersistentCacheLayer: Send + Sync {
@@ -160,6 +180,10 @@ struct PersistedEntry {
     created_at_epoch_secs: u64,
     ttl_seconds: u64,
     stale_after_seconds: u64,
+    /// Appended last on purpose: bincode is positional, so an entry written by
+    /// an older build runs out of bytes here and is rejected as a miss rather
+    /// than being mis-parsed into a different field.
+    headers: Vec<(String, String)>,
 }
 
 struct DiskCacheLayer {
@@ -366,6 +390,7 @@ impl RedisCacheLayer {
             stale_after_seconds: entry.stale_after.as_secs(),
             compressed,
             data,
+            headers: entry.headers.clone(),
         };
 
         bincode::serialize(&persisted)
@@ -390,6 +415,7 @@ impl RedisCacheLayer {
         Some(CacheEntry {
             data,
             content_type: persisted.content_type,
+            headers: persisted.headers,
             tags: persisted.tags,
             created_at_epoch_secs: persisted.created_at_epoch_secs,
             ttl: Duration::from_secs(persisted.ttl_seconds),
@@ -567,11 +593,12 @@ impl CacheManager {
 
     /// Get an entry from cache
     pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
-        self.get_with_metadata(key).await.map(|(data, _)| data)
+        self.get_with_metadata(key).await.map(|hit| hit.data)
     }
 
-    /// Get an entry and its content-type from cache
-    pub async fn get_with_metadata(&self, key: &str) -> Option<(Vec<u8>, String)> {
+    /// Get an entry together with the response metadata needed to rebuild the
+    /// reply the application originally produced.
+    pub async fn get_with_metadata(&self, key: &str) -> Option<CachedResponse> {
         if !self.config.enable {
             return None;
         }
@@ -596,7 +623,11 @@ impl CacheManager {
                     }
                     self.stats.l1.hits.fetch_add(1, Ordering::Relaxed);
                     debug!("L1 cache hit: {}", key);
-                    return Some((entry.data.clone(), entry.content_type.clone()));
+                    return Some(CachedResponse {
+                        data: entry.data.clone(),
+                        content_type: entry.content_type.clone(),
+                        headers: entry.headers.clone(),
+                    });
                 }
             } else {
                 self.stats.l1.misses.fetch_add(1, Ordering::Relaxed);
@@ -627,7 +658,11 @@ impl CacheManager {
                     self.write_l1(&key, entry.clone()).await;
                 }
 
-                return Some((entry.data, entry.content_type));
+                return Some(CachedResponse {
+                    data: entry.data,
+                    content_type: entry.content_type,
+                    headers: entry.headers,
+                });
             }
             self.record_l2_op(started, true);
             self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
@@ -636,14 +671,16 @@ impl CacheManager {
         None
     }
 
-    /// Store an entry in cache using default layer policy.
+    /// Store an entry in cache using default layer policy, replaying no extra
+    /// headers on a hit.
     pub async fn set(&self, key: &str, data: Vec<u8>, content_type: &str, tags: Vec<String>) {
         if !self.config.enable {
             return;
         }
 
         let ttl = Duration::from_secs(self.config.default_ttl);
-        self.set_with_ttl(key, data, content_type, tags, ttl).await;
+        self.set_with_ttl(key, data, content_type, Vec::new(), tags, ttl)
+            .await;
     }
 
     /// Store an entry with custom ttl and default stale policy.
@@ -652,19 +689,31 @@ impl CacheManager {
         key: &str,
         data: Vec<u8>,
         content_type: &str,
+        headers: Vec<(String, String)>,
         tags: Vec<String>,
         ttl: Duration,
     ) {
-        self.set_with_lifetime(key, data, content_type, tags, CacheLifetime::from_ttl(ttl))
-            .await;
+        self.set_with_lifetime(
+            key,
+            data,
+            content_type,
+            headers,
+            tags,
+            CacheLifetime::from_ttl(ttl),
+        )
+        .await;
     }
 
     /// Store an entry with explicit ttl/stale policy.
+    ///
+    /// `headers` are replayed verbatim on every hit, so the caller must have
+    /// already stripped hop-by-hop and per-response headers from them.
     pub async fn set_with_lifetime(
         &self,
         key: &str,
         data: Vec<u8>,
         content_type: &str,
+        headers: Vec<(String, String)>,
         tags: Vec<String>,
         lifetime: CacheLifetime,
     ) {
@@ -676,6 +725,7 @@ impl CacheManager {
         let entry = CacheEntry::new(
             data,
             content_type.to_string(),
+            headers,
             tags.clone(),
             lifetime.ttl,
             lifetime.stale_after,
@@ -1164,6 +1214,7 @@ mod tests {
         let entry = CacheEntry::new(
             vec![b'x'; 4096],
             "text/html".to_string(),
+            vec![("x-frame-options".to_string(), "SAMEORIGIN".to_string())],
             vec!["domain:example.test".to_string()],
             Duration::from_secs(300),
             Duration::from_secs(120),
@@ -1174,6 +1225,7 @@ mod tests {
 
         assert_eq!(decoded.data, entry.data);
         assert_eq!(decoded.content_type, entry.content_type);
+        assert_eq!(decoded.headers, entry.headers);
         assert_eq!(decoded.tags, entry.tags);
         assert_eq!(decoded.ttl, entry.ttl);
         assert_eq!(decoded.stale_after, entry.stale_after);
@@ -1240,6 +1292,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_headers_survive_both_cache_layers() {
+        let dir = tempdir().unwrap();
+        let mut config = CacheConfig::default();
+        config.disk_path = dir.path().to_string_lossy().to_string();
+        config.l1_enabled = true;
+        config.l2_enabled = true;
+
+        let headers = vec![
+            ("x-frame-options".to_string(), "SAMEORIGIN".to_string()),
+            ("cache-control".to_string(), "max-age=600".to_string()),
+        ];
+
+        let writer = CacheManager::new(&config);
+        writer
+            .set_with_ttl(
+                "page:example.com:/headers",
+                b"body".to_vec(),
+                "text/html",
+                headers.clone(),
+                vec![],
+                Duration::from_secs(300),
+            )
+            .await;
+
+        // L1, from the same process that wrote it.
+        let l1 = writer
+            .get_with_metadata("page:example.com:/headers")
+            .await
+            .expect("l1 hit");
+        assert_eq!(l1.headers, headers);
+        assert_eq!(l1.content_type, "text/html");
+
+        // L2, through a bincode round-trip on disk.
+        let reader = CacheManager::new(&config);
+        let l2 = reader
+            .get_with_metadata("page:example.com:/headers")
+            .await
+            .expect("l2 hit");
+        assert_eq!(l2.headers, headers);
+        assert_eq!(l2.data, b"body".to_vec());
+    }
+
+    #[tokio::test]
     async fn test_stale_entry_is_not_served() {
         let dir = tempdir().unwrap();
         let mut config = CacheConfig::default();
@@ -1253,6 +1348,7 @@ mod tests {
                 "page:example.com:/stale",
                 b"stale".to_vec(),
                 "text/html",
+                vec![],
                 vec![],
                 CacheLifetime::new(Duration::from_secs(10), Duration::from_secs(1)),
             )
