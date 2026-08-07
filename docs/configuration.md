@@ -24,16 +24,17 @@ listen = "0.0.0.0:8080"
 # Options: "auto" (uses CPU cores), or specific number like "4"
 workers = "auto"
 
-# Maximum concurrent connections
+# Maximum concurrent connections (accepted, not yet enforced)
 max_connections = 10000
 
-# Keep-alive timeout in seconds
+# Keep-alive timeout in seconds (accepted, not yet enforced)
 keepalive_timeout = 75
 
-# Request timeout in seconds
+# Request timeout in seconds (accepted, not yet enforced)
 request_timeout = 60
 
 # Request body size limit (e.g., "10M", "100K", "1G")
+# A request whose body exceeds this is answered with 413 Payload Too Large.
 max_body_size = "100M"
 
 # Server header (set to empty string to hide)
