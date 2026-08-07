@@ -77,6 +77,18 @@ impl Config {
             ));
         }
 
+        // A body cap that cannot be parsed would silently fall back to a
+        // different limit than the operator wrote down, so refuse to start.
+        match parse_byte_size(&self.server.max_body_size) {
+            Some(0) | None => {
+                return Err(ConfigError::ValidationError(format!(
+                    "max_body_size must be a positive size such as \"100M\", got \"{}\"",
+                    self.server.max_body_size
+                )));
+            }
+            Some(_) => {}
+        }
+
         // Validate PHP settings
         if self.php.workers == 0 {
             return Err(ConfigError::ValidationError(
@@ -149,6 +161,41 @@ impl Default for ServerConfig {
             max_body_size: default_max_body_size(),
         }
     }
+}
+
+impl ServerConfig {
+    /// `max_body_size` resolved to a byte count.
+    ///
+    /// `Config::validate` rejects an unparsable value at load time, so the
+    /// fallback only applies to a `ServerConfig` assembled in code.
+    pub fn max_body_size_bytes(&self) -> u64 {
+        parse_byte_size(&self.max_body_size).unwrap_or(DEFAULT_MAX_BODY_SIZE_BYTES)
+    }
+}
+
+const DEFAULT_MAX_BODY_SIZE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Parse a size string such as `100M`, `512K`, `2G` or a plain byte count.
+///
+/// Returns `None` for anything unparsable, so a typo surfaces as a validation
+/// error instead of quietly becoming some other limit.
+fn parse_byte_size(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    // Accept both "100M" and "100MB".
+    let trimmed = trimmed.strip_suffix(['b', 'B']).unwrap_or(trimmed);
+
+    let (digits, multiplier) = match trimmed.as_bytes().last()? {
+        b'k' | b'K' => (&trimmed[..trimmed.len() - 1], 1024),
+        b'm' | b'M' => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
+        b'g' | b'G' => (&trimmed[..trimmed.len() - 1], 1024 * 1024 * 1024),
+        _ => (trimmed, 1),
+    };
+
+    digits
+        .trim_end()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(multiplier)
 }
 
 fn default_listen() -> String {
@@ -556,6 +603,54 @@ mod tests {
         assert_eq!(config.server.workers, "4");
         assert_eq!(config.php.version, "8.3");
         assert_eq!(config.cache.default_ttl, 7200);
+    }
+
+    #[test]
+    fn test_parse_byte_size() {
+        assert_eq!(parse_byte_size("100M"), Some(100 * 1024 * 1024));
+        assert_eq!(parse_byte_size("100MB"), Some(100 * 1024 * 1024));
+        assert_eq!(parse_byte_size(" 512k "), Some(512 * 1024));
+        assert_eq!(parse_byte_size("2G"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("1048576"), Some(1_048_576));
+        assert_eq!(parse_byte_size("0"), Some(0));
+
+        assert_eq!(parse_byte_size(""), None);
+        assert_eq!(parse_byte_size("M"), None);
+        assert_eq!(parse_byte_size("100 megabytes"), None);
+        assert_eq!(parse_byte_size("-1"), None);
+        // Would overflow u64 rather than wrap to a small limit.
+        assert_eq!(parse_byte_size("18446744073709551615G"), None);
+    }
+
+    #[test]
+    fn test_max_body_size_bytes() {
+        let config = Config::default();
+        assert_eq!(config.server.max_body_size_bytes(), 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_rejects_unparsable_max_body_size() {
+        let toml = r#"
+            [server]
+            max_body_size = "100 megabytes"
+        "#;
+
+        let err = Config::from_str(toml).expect_err("unparsable max_body_size must be rejected");
+        assert!(
+            err.to_string().contains("max_body_size"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_rejects_zero_max_body_size() {
+        let toml = r#"
+            [server]
+            max_body_size = "0"
+        "#;
+
+        assert!(Config::from_str(toml).is_err());
     }
 
     #[test]
