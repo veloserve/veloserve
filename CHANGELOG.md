@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- `[server] max_connections` and `[server] keepalive_timeout` are now enforced. Both keys have been parsed, validated, printed by `veloserve config show` and documented since the config module was written, but no code ever read them: the accept loops spawned an unbounded task per socket and built each connection with no timer, so hyper had no way to apply a header read timeout. A client could open sockets and dribble one header byte at a time until the process ran out of file descriptors and tasks — on shared hosting, one tenant's attacker taking down every tenant. Connections are now capped by a semaphore shared across the HTTP and HTTPS listeners, and a connection that holds a slot without a request in flight is closed after `keepalive_timeout`.
+- The TLS accept loop performed its handshake inside the spawned task with no bound, so a client could hold a connection slot open by starting a handshake and stalling. The handshake is now subject to the same `keepalive_timeout`.
+
+### Notes for operators
+
+- Defaults are unchanged (`max_connections = 10000`, `keepalive_timeout = 75`), so a server that was within its documented limits behaves as before — it is now held to them. Set `keepalive_timeout = 0` to restore the previous unbounded behaviour.
+- `[server] request_timeout` is still not enforced anywhere; bounding request *handling* is a separate change.
+
+---
+
 ## 1.0.6 - 2026-03-08
 
 Fixes for WHM plugin visibility, API token creation, and WordPress plugin registration so Plugin + VeloServe work end-to-end on cPanel.

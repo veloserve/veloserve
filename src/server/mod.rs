@@ -24,12 +24,14 @@ use hyper::server::conn::http1;
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// VeloServe HTTP Server
 pub struct Server {
@@ -70,6 +72,18 @@ impl Server {
         }
         self.warmer.start();
 
+        // One budget shared by the HTTP and HTTPS listeners: `max_connections`
+        // is a limit on the server, not on a single listener.
+        let limiter = Arc::new(Semaphore::new(self.config.server.max_connections));
+        info!(
+            "Connection limit: {} concurrent, idle timeout: {}",
+            self.config.server.max_connections,
+            match idle_timeout(&self.config) {
+                Some(d) => format!("{}s", d.as_secs()),
+                None => "disabled".to_string(),
+            }
+        );
+
         let http_listener = TcpListener::bind(addr).await?;
         info!("Server listening on http://{}", addr);
 
@@ -93,6 +107,7 @@ impl Server {
                     let cache = self.cache.clone();
                     let warmer = self.warmer.clone();
                     let php_pool = self.php_pool.clone();
+                    let limiter = limiter.clone();
 
                     Some(tokio::spawn(async move {
                         Self::accept_tls_loop(
@@ -102,6 +117,7 @@ impl Server {
                             cache,
                             warmer,
                             php_pool,
+                            limiter,
                         )
                         .await;
                     }))
@@ -116,7 +132,7 @@ impl Server {
         };
 
         // HTTP accept loop (runs forever)
-        self.accept_http_loop(http_listener).await;
+        self.accept_http_loop(http_listener, limiter).await;
 
         if let Some(h) = tls_handle {
             h.abort();
@@ -124,8 +140,25 @@ impl Server {
         Ok(())
     }
 
-    async fn accept_http_loop(&self, listener: TcpListener) {
+    async fn accept_http_loop(&self, listener: TcpListener, limiter: Arc<Semaphore>) {
         loop {
+            // Take the permit before accepting. At the limit we stop pulling
+            // sockets off the accept queue, so excess connections cost us
+            // nothing and back up in the kernel instead of piling up as tasks
+            // and file descriptors we have no budget to serve.
+            //
+            // The consequence is that each accept loop holds one permit while
+            // parked here, so a listener reserves a slot before it has a
+            // connection to put in it. Irrelevant at any realistic limit, but
+            // it means `max_connections` should exceed the listener count.
+            let permit = match limiter.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!("Connection limiter closed, stopping HTTP accept loop");
+                    return;
+                }
+            };
+
             let (stream, remote_addr) = match listener.accept().await {
                 Ok(conn) => conn,
                 Err(e) => {
@@ -141,31 +174,24 @@ impl Server {
             let php_pool = self.php_pool.clone();
 
             tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let config = config.clone();
-                    let cache = cache.clone();
-                    let warmer = warmer.clone();
-                    let php_pool = php_pool.clone();
-                    async move {
-                        handle_request(req, remote_addr, config, cache, warmer, php_pool, false)
-                            .await
-                    }
-                });
+                // Held for the lifetime of the connection; released on drop.
+                let _permit = permit;
 
-                let conn = http1::Builder::new()
-                    .keep_alive(true)
-                    .serve_connection(io, service);
-
-                if let Err(e) = conn.await {
-                    if !is_connection_closed_error(&e) {
-                        error!("Connection error: {}", e);
-                    }
-                }
+                serve_connection(
+                    TokioIo::new(stream),
+                    remote_addr,
+                    config,
+                    cache,
+                    warmer,
+                    php_pool,
+                    false,
+                )
+                .await;
             });
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn accept_tls_loop(
         listener: TcpListener,
         acceptor: TlsAcceptor,
@@ -173,8 +199,17 @@ impl Server {
         cache: Arc<CacheManager>,
         warmer: Arc<CacheWarmer>,
         php_pool: Arc<PhpPool>,
+        limiter: Arc<Semaphore>,
     ) {
         loop {
+            let permit = match limiter.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!("Connection limiter closed, stopping HTTPS accept loop");
+                    return;
+                }
+            };
+
             let (stream, remote_addr) = match listener.accept().await {
                 Ok(conn) => conn,
                 Err(e) => {
@@ -190,35 +225,46 @@ impl Server {
             let php_pool = php_pool.clone();
 
             tokio::spawn(async move {
-                let tls_stream = match acceptor.accept(stream).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        debug!("TLS handshake failed from {}: {}", remote_addr, e);
-                        return;
-                    }
+                let _permit = permit;
+
+                // A stalled handshake never reaches hyper, so it needs its own
+                // bound or a client can hold a permit open indefinitely.
+                let handshake = acceptor.accept(stream);
+                let tls_stream = match idle_timeout(&config) {
+                    Some(limit) => match tokio::time::timeout(limit, handshake).await {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            debug!("TLS handshake failed from {}: {}", remote_addr, e);
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(
+                                "TLS handshake from {} timed out after {}s",
+                                remote_addr,
+                                limit.as_secs()
+                            );
+                            return;
+                        }
+                    },
+                    None => match handshake.await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            debug!("TLS handshake failed from {}: {}", remote_addr, e);
+                            return;
+                        }
+                    },
                 };
 
-                let io = TokioIo::new(tls_stream);
-                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let config = config.clone();
-                    let cache = cache.clone();
-                    let warmer = warmer.clone();
-                    let php_pool = php_pool.clone();
-                    async move {
-                        handle_request(req, remote_addr, config, cache, warmer, php_pool, true)
-                            .await
-                    }
-                });
-
-                let conn = http1::Builder::new()
-                    .keep_alive(true)
-                    .serve_connection(io, service);
-
-                if let Err(e) = conn.await {
-                    if !is_connection_closed_error(&e) {
-                        error!("TLS connection error: {}", e);
-                    }
-                }
+                serve_connection(
+                    TokioIo::new(tls_stream),
+                    remote_addr,
+                    config,
+                    cache,
+                    warmer,
+                    php_pool,
+                    true,
+                )
+                .await;
             });
         }
     }
@@ -262,9 +308,65 @@ impl Server {
     }
 }
 
-/// Check if error is just a closed connection (not worth logging)
-fn is_connection_closed_error(e: &hyper::Error) -> bool {
-    if e.is_incomplete_message() {
+/// Bound on how long a connection may occupy a slot without a request in
+/// flight: the TLS handshake, and reading each request head — which includes
+/// the idle wait between keep-alive requests.
+///
+/// `keepalive_timeout = 0` disables it and restores the previous unbounded
+/// behaviour.
+fn idle_timeout(config: &Config) -> Option<Duration> {
+    match config.server.keepalive_timeout {
+        0 => None,
+        secs => Some(Duration::from_secs(secs)),
+    }
+}
+
+/// Serve one accepted connection to completion.
+///
+/// Shared by the HTTP and HTTPS accept loops so the two cannot drift apart on
+/// timeout configuration.
+async fn serve_connection<I>(
+    io: TokioIo<I>,
+    remote_addr: SocketAddr,
+    config: Arc<Config>,
+    cache: Arc<CacheManager>,
+    warmer: Arc<CacheWarmer>,
+    php_pool: Arc<PhpPool>,
+    is_https: bool,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let idle = idle_timeout(&config);
+
+    let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+        let config = config.clone();
+        let cache = cache.clone();
+        let warmer = warmer.clone();
+        let php_pool = php_pool.clone();
+        async move { handle_request(req, remote_addr, config, cache, warmer, php_pool, is_https).await }
+    });
+
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(true);
+    if let Some(limit) = idle {
+        // hyper only enforces a header read timeout when a timer is installed,
+        // so the two have to be set together.
+        builder.timer(TokioTimer::new()).header_read_timeout(limit);
+    }
+
+    if let Err(e) = builder.serve_connection(io, service).await {
+        if is_benign_connection_error(&e) {
+            debug!("Connection from {} closed: {}", remote_addr, e);
+        } else {
+            error!("Connection error from {}: {}", remote_addr, e);
+        }
+    }
+}
+
+/// Check if an error is a client going away or timing out, rather than a fault
+/// worth logging at error level.
+fn is_benign_connection_error(e: &hyper::Error) -> bool {
+    if e.is_incomplete_message() || e.is_timeout() {
         return true;
     }
     if let Some(source) = e.source() {
