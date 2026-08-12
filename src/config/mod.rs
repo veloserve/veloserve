@@ -91,6 +91,12 @@ impl Config {
                     "SSL cert and key paths must be specified".to_string(),
                 ));
             }
+
+            // `protocols` is a security setting. Accepting a value we cannot
+            // apply would leave the operator believing a version is disabled
+            // when it is not, so an unusable list refuses to start.
+            ssl.protocol_versions()
+                .map_err(ConfigError::ValidationError)?;
         }
 
         Ok(())
@@ -461,6 +467,62 @@ fn default_protocols() -> Vec<String> {
     vec!["TLSv1.2".to_string(), "TLSv1.3".to_string()]
 }
 
+/// A TLS protocol version VeloServe can serve.
+///
+/// Kept free of `rustls` types so the config module stays independent of the
+/// TLS backend; `server::tls` maps these onto rustls' version constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsVersion {
+    Tls12,
+    Tls13,
+}
+
+impl SslConfig {
+    /// Parse `protocols` into the versions to enable, in config order.
+    ///
+    /// `Err` carries a message suitable for a validation error. Duplicates are
+    /// collapsed rather than rejected — repeating a version is harmless and
+    /// says the same thing as listing it once.
+    pub fn protocol_versions(&self) -> Result<Vec<TlsVersion>, String> {
+        if self.protocols.is_empty() {
+            return Err(
+                "ssl.protocols must list at least one protocol (\"TLSv1.2\", \"TLSv1.3\")"
+                    .to_string(),
+            );
+        }
+
+        let mut versions: Vec<TlsVersion> = Vec::with_capacity(self.protocols.len());
+        for raw in &self.protocols {
+            let version = parse_tls_version(raw).ok_or_else(|| {
+                format!(
+                    "ssl.protocols contains \"{}\"; VeloServe serves only \"TLSv1.2\" and \
+                     \"TLSv1.3\" (TLS 1.0/1.1 and SSLv2/v3 are not supported)",
+                    raw
+                )
+            })?;
+            if !versions.contains(&version) {
+                versions.push(version);
+            }
+        }
+
+        Ok(versions)
+    }
+}
+
+/// Map a configured protocol name onto a version, or `None` if unsupported.
+///
+/// Both the `TLSv1.2` spelling used throughout the docs and the shorter
+/// `TLS1.2` are accepted, case-insensitively. Anything else — including the
+/// legacy versions rustls cannot speak — is rejected by the caller rather than
+/// skipped, so a typo cannot quietly widen what the server accepts.
+fn parse_tls_version(raw: &str) -> Option<TlsVersion> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tlsv1.2" | "tls1.2" => Some(TlsVersion::Tls12),
+        "tlsv1.3" | "tls1.3" => Some(TlsVersion::Tls13),
+        _ => None,
+    }
+}
+
 /// Virtual host configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualHostConfig {
@@ -566,5 +628,109 @@ mod tests {
 
         config.server.workers = "auto".to_string();
         assert!(config.worker_threads() > 0);
+    }
+
+    fn ssl_config_with(protocols: &[&str]) -> SslConfig {
+        SslConfig {
+            cert: "/etc/veloserve/ssl/cert.pem".to_string(),
+            key: "/etc/veloserve/ssl/key.pem".to_string(),
+            protocols: protocols.iter().map(|p| p.to_string()).collect(),
+            ocsp_stapling: false,
+        }
+    }
+
+    #[test]
+    fn test_default_protocols_parse_to_both_versions() {
+        let ssl = SslConfig {
+            protocols: default_protocols(),
+            ..ssl_config_with(&[])
+        };
+        assert_eq!(
+            ssl.protocol_versions().unwrap(),
+            vec![TlsVersion::Tls12, TlsVersion::Tls13]
+        );
+    }
+
+    #[test]
+    fn test_protocol_versions_are_order_preserving_and_deduped() {
+        let ssl = ssl_config_with(&["TLSv1.3", "TLSv1.2", "tls1.3"]);
+        assert_eq!(
+            ssl.protocol_versions().unwrap(),
+            vec![TlsVersion::Tls13, TlsVersion::Tls12]
+        );
+    }
+
+    #[test]
+    fn test_protocol_version_spellings() {
+        assert_eq!(parse_tls_version("TLSv1.2"), Some(TlsVersion::Tls12));
+        assert_eq!(parse_tls_version("tlsv1.2"), Some(TlsVersion::Tls12));
+        assert_eq!(parse_tls_version("TLS1.2"), Some(TlsVersion::Tls12));
+        assert_eq!(parse_tls_version(" TLSv1.3 "), Some(TlsVersion::Tls13));
+
+        // Legacy versions rustls cannot speak must not be silently dropped.
+        assert_eq!(parse_tls_version("TLSv1.1"), None);
+        assert_eq!(parse_tls_version("TLSv1.0"), None);
+        assert_eq!(parse_tls_version("SSLv3"), None);
+        assert_eq!(parse_tls_version("TLSv1.4"), None);
+        assert_eq!(parse_tls_version(""), None);
+    }
+
+    #[test]
+    fn test_rejects_unsupported_protocol() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+            protocols = ["TLSv1.1", "TLSv1.2"]
+        "#;
+
+        let err = Config::from_str(toml).expect_err("TLSv1.1 must be rejected, not ignored");
+        assert!(
+            err.to_string().contains("TLSv1.1"),
+            "error should name the offending value: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_rejects_empty_protocol_list() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+            protocols = []
+        "#;
+
+        assert!(Config::from_str(toml).is_err());
+    }
+
+    #[test]
+    fn test_accepts_single_protocol() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+            protocols = ["TLSv1.3"]
+        "#;
+
+        let config = Config::from_str(toml).expect("TLSv1.3-only is a valid configuration");
+        let ssl = config.ssl.expect("[ssl] section parsed");
+        assert_eq!(ssl.protocol_versions().unwrap(), vec![TlsVersion::Tls13]);
+    }
+
+    #[test]
+    fn test_omitted_protocols_defaults_to_both() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+        "#;
+
+        let config = Config::from_str(toml).expect("protocols is optional");
+        let ssl = config.ssl.expect("[ssl] section parsed");
+        assert_eq!(
+            ssl.protocol_versions().unwrap(),
+            vec![TlsVersion::Tls12, TlsVersion::Tls13]
+        );
     }
 }
