@@ -4,10 +4,11 @@
 //! Uses EA-PHP, CloudLinux alt-PHP, or system php-cgi as the execution engine.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::protocol::{PhpRequest, PhpResponse};
+use crate::sandbox;
 
 pub struct PhpWorker {
     pub id: usize,
@@ -22,7 +23,8 @@ pub struct WorkerPool {
     max_execution_time: u32,
     php_ini: Option<PathBuf>,
     php_binary: PathBuf,
-    request_queue: VecDeque<PhpRequest>,
+    /// Overflow requests, each paired with its sandbox-validated script path.
+    request_queue: VecDeque<(PhpRequest, PathBuf)>,
 }
 
 impl WorkerPool {
@@ -86,7 +88,12 @@ impl WorkerPool {
         })
     }
 
-    pub fn execute(&mut self, request: &PhpRequest) -> PhpResponse {
+    /// Run `script` on behalf of `request`.
+    ///
+    /// `script` is the path the sandbox already validated and canonicalized;
+    /// `request.script_path` is the caller's unchecked spelling and must not be
+    /// used here.
+    pub fn execute(&mut self, request: &PhpRequest, script: &Path) -> PhpResponse {
         if let Some(worker) = self.workers.iter_mut().find(|w| !w.busy) {
             worker.busy = true;
             let result = run_php(
@@ -94,11 +101,16 @@ impl WorkerPool {
                 &self.memory_limit,
                 self.max_execution_time,
                 request,
+                script,
             );
             worker.busy = false;
             result
         } else if self.request_queue.len() < 100 {
-            self.request_queue.push_back(request.clone());
+            // The validated path is queued alongside the request so that a
+            // future drain runs the checked path rather than re-deriving it
+            // from the caller's unchecked `script_path`.
+            self.request_queue
+                .push_back((request.clone(), script.to_path_buf()));
             PhpResponse::queued()
         } else {
             PhpResponse::error("Worker pool exhausted, request dropped")
@@ -127,18 +139,22 @@ impl WorkerPool {
 }
 
 fn run_php(
-    php_binary: &std::path::Path,
+    php_binary: &Path,
     memory_limit: &str,
     max_execution_time: u32,
     request: &PhpRequest,
+    script: &Path,
 ) -> PhpResponse {
     let mut cmd = Command::new(php_binary);
     cmd.arg("-d").arg(format!("memory_limit={}", memory_limit));
     cmd.arg("-d")
         .arg(format!("max_execution_time={}", max_execution_time));
-    cmd.arg(&request.script_path);
+    cmd.arg(script);
 
-    for (key, value) in &request.server_vars {
+    // `server_vars` is caller-supplied. Passing it through wholesale would let
+    // a caller set LD_PRELOAD, PHPRC or PHP_INI_SCAN_DIR and execute its own
+    // code as the vephp user regardless of which script it is allowed to run.
+    for (key, value) in sandbox::sanitize_server_vars(&request.server_vars) {
         cmd.env(key, value);
     }
 
