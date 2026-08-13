@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### vephp worker (security)
+
+The `vephp` Unix socket was an unauthenticated "execute this file" service reachable by every local user. On the shared-hosting and cPanel deployments it targets, every tenant is a local user, so this was a cross-tenant privilege escalation. Anyone running `vephp` should upgrade.
+
+- Socket is now created mode **0660** instead of 0666, so only the owner and the socket's group can connect. **Operators must add the user VeloServe runs as to that group.**
+- Added `--docroot <PATH>` (repeatable). `script_path` from a request is now canonicalized and must resolve to a regular `.php` file inside a configured document root; `..` traversal and symlinks pointing out of a root are refused. With no `--docroot` set, `vephp` starts, warns, and refuses every Execute request rather than running whatever path a caller names.
+- Request environment is now allowlisted to CGI/1.1 variables plus `HTTP_*`. Previously every caller-supplied `server_vars` entry was passed through, so `LD_PRELOAD`, `PHPRC` or `PHP_INI_SCAN_DIR` could run the caller's code as the `vephp` user. `HTTP_PROXY` is dropped as well (httpoxy, CVE-2016-5385).
+- Both directions of the socket protocol are now length-prefixed frames (4-byte big-endian length, 8 MiB cap). The previous single 64 KiB read truncated any larger request into a deserialization error and could accept a short read as a complete message.
+- Connections now carry a 30-second read/write timeout, so a caller cannot hold serving threads open indefinitely.
+
 ## 1.0.6 - 2026-03-08
 
 Fixes for WHM plugin visibility, API token creation, and WordPress plugin registration so Plugin + VeloServe work end-to-end on cPanel.
