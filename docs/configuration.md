@@ -30,7 +30,10 @@ max_connections = 10000
 # Keep-alive timeout in seconds
 keepalive_timeout = 75
 
-# Request timeout in seconds
+# How long one request may take to produce a response, in seconds. Covers
+# reading the request body, cache lookups, filesystem work and PHP execution;
+# a request that exceeds it is answered with 504 Gateway Timeout.
+# Set to 0 to disable (not recommended — it is what bounds a stalled upload).
 request_timeout = 60
 
 # Request body size limit (e.g., "10M", "100K", "1G")
