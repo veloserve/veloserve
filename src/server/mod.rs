@@ -20,16 +20,18 @@ use crate::php::PhpPool;
 use anyhow::Result;
 use bytes::Bytes;
 use http_body_util::Full;
+use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// VeloServe HTTP Server
 pub struct Server {
@@ -262,6 +264,46 @@ impl Server {
     }
 }
 
+/// Bound on how long a single request may take to produce a response: reading
+/// the request body, cache lookups, filesystem work, and PHP execution.
+///
+/// `request_timeout = 0` disables it, restoring the previous behaviour of
+/// letting a request run for as long as it likes.
+fn request_timeout(config: &Config) -> Option<Duration> {
+    match config.server.request_timeout {
+        0 => None,
+        secs => Some(Duration::from_secs(secs)),
+    }
+}
+
+/// Response sent when a request exceeds `[server] request_timeout`.
+///
+/// Built without `Response::builder()` so there is no fallible step, and so no
+/// `unwrap()`, on a path that only runs when something has already gone wrong.
+fn gateway_timeout() -> Response<Full<Bytes>> {
+    let body = r#"<!DOCTYPE html>
+<html>
+<head><title>504 Gateway Timeout</title></head>
+<body>
+<h1>504 Gateway Timeout</h1>
+<p>The server took too long to process this request.</p>
+<hr>
+<p><em>VeloServe</em></p>
+</body>
+</html>"#;
+
+    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
+    *response.status_mut() = StatusCode::GATEWAY_TIMEOUT;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert("Server", HeaderValue::from_static(crate::SERVER_NAME));
+    response
+}
+
 /// Check if error is just a closed connection (not worth logging)
 fn is_connection_closed_error(e: &hyper::Error) -> bool {
     if e.is_incomplete_message() {
@@ -297,10 +339,28 @@ async fn handle_request(
     debug!("{} {} from {}", method, uri, remote_addr);
 
     // Create request handler
+    let limit = request_timeout(&config);
     let handler = RequestHandler::new(config, cache, warmer, php_pool);
 
-    // Handle the request
-    let response = match handler.handle(req).await {
+    // Handle the request, bounded by `[server] request_timeout`
+    let handled = match limit {
+        Some(limit) => match tokio::time::timeout(limit, handler.handle(req)).await {
+            Ok(handled) => handled,
+            Err(_) => {
+                warn!(
+                    "{} {} from {} timed out after {}s",
+                    method,
+                    uri,
+                    remote_addr,
+                    limit.as_secs()
+                );
+                Ok(gateway_timeout())
+            }
+        },
+        None => handler.handle(req).await,
+    };
+
+    let response = match handled {
         Ok(resp) => resp,
         Err(e) => {
             error!("Request handling error: {}", e);
@@ -343,3 +403,42 @@ where
 }
 
 use std::error::Error;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_request_timeout(secs: u64) -> Config {
+        let mut config = Config::default();
+        config.server.request_timeout = secs;
+        config
+    }
+
+    #[test]
+    fn request_timeout_uses_the_configured_seconds() {
+        let config = config_with_request_timeout(30);
+        assert_eq!(request_timeout(&config), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn request_timeout_defaults_to_sixty_seconds() {
+        let config = Config::default();
+        assert_eq!(request_timeout(&config), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn request_timeout_of_zero_disables_the_bound() {
+        let config = config_with_request_timeout(0);
+        assert_eq!(request_timeout(&config), None);
+    }
+
+    #[test]
+    fn gateway_timeout_is_a_504_with_the_server_header() {
+        let response = gateway_timeout();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            response.headers().get("Server").map(|v| v.as_bytes()),
+            Some(crate::SERVER_NAME.as_bytes())
+        );
+    }
+}

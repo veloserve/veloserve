@@ -17,7 +17,8 @@ max_connections = 10000
 # Keep-alive timeout in seconds
 keepalive_timeout = 75
 
-# Request timeout in seconds
+# How long one request may take to produce a response, in seconds: body read,
+# cache lookup, filesystem work and PHP. Exceeding it returns 504. 0 disables.
 request_timeout = 60
 
 # Maximum request body size
