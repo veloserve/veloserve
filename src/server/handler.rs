@@ -3,7 +3,9 @@
 //! Handles incoming HTTP requests similar to Nginx/Apache/LiteSpeed.
 //! Supports static files, PHP processing, and URL rewriting.
 
-use crate::cache::{build_page_cache_key, build_page_cache_key_scoped, CacheManager};
+use crate::cache::{
+    build_page_cache_key, build_page_cache_key_scoped, build_page_cache_key_with_vary, CacheManager,
+};
 use crate::config::Config;
 use crate::php::sapi::PhpResponse;
 use crate::php::PhpPool;
@@ -1062,7 +1064,11 @@ impl RequestHandler {
     }
 
     /// Generate cache key for request
-    fn cache_key(&self, req: &Request<hyper::body::Incoming>) -> String {
+    fn cache_key(
+        &self,
+        req: &Request<hyper::body::Incoming>,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> String {
         let host = req
             .headers()
             .get("host")
@@ -1074,13 +1080,46 @@ impl RequestHandler {
             .map(|pq| pq.as_str())
             .unwrap_or(req.uri().path());
 
-        build_page_cache_key_scoped(
+        let scoped = build_page_cache_key_scoped(
             host,
             self.cache_site(req).as_deref(),
             self.cache_store(req).as_deref(),
             self.cache_variant(req).as_deref(),
             path,
-        )
+        );
+
+        build_page_cache_key_with_vary(scoped, &self.cache_vary_values(req, vhost))
+    }
+
+    /// Read the vhost's configured `[virtualhost.cache] vary` headers off the request.
+    ///
+    /// A configured header that the request did not send is reported as `None`
+    /// rather than dropped, so its absence stays part of the cache key. A header
+    /// that is present but not valid UTF-8 is read lossily rather than treated as
+    /// absent, so a malformed value cannot share the entry of a request that
+    /// omitted the header entirely.
+    fn cache_vary_values(
+        &self,
+        req: &Request<hyper::body::Incoming>,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> Vec<(String, Option<String>)> {
+        let Some(vary) = vhost.and_then(|v| v.cache.as_ref()).map(|c| &c.vary) else {
+            return Vec::new();
+        };
+
+        vary.iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                // `HeaderMap` lookup is already case-insensitive, so the configured
+                // spelling needs no normalization here.
+                let value = req
+                    .headers()
+                    .get(name)
+                    .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+                (name.to_string(), value)
+            })
+            .collect()
     }
 
     fn cache_site(&self, req: &Request<hyper::body::Incoming>) -> Option<String> {
@@ -1328,7 +1367,7 @@ impl RequestHandler {
             .unwrap_or(self.config.cache.default_ttl);
 
         Some(CacheContext {
-            key: self.cache_key(req),
+            key: self.cache_key(req, vhost),
             domain: host,
             path: path.to_string(),
             ttl: Duration::from_secs(ttl),

@@ -22,6 +22,11 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Result<Self> {
+        Self::start_with_vary(&[]).await
+    }
+
+    /// Start a server whose single vhost varies its cache on `vary` headers.
+    async fn start_with_vary(vary: &[&str]) -> Result<Self> {
         let docroot = tempfile::tempdir().context("create temp docroot")?;
         std::fs::create_dir_all(docroot.path().join("catalog")).context("create catalog dir")?;
         std::fs::write(docroot.path().join("catalog").join("a.html"), "<h1>A</h1>")
@@ -32,10 +37,24 @@ impl TestServer {
         let addr = reserve_local_addr().context("reserve local port")?;
         let config_dir = tempfile::tempdir().context("create temp config dir")?;
         let config_path = config_dir.path().join("veloserve.toml");
+        let vhost_cache = if vary.is_empty() {
+            String::new()
+        } else {
+            let list = vary
+                .iter()
+                .map(|name| format!("\"{}\"", name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "\n[virtualhost.cache]\nenable = true\nttl = 3600\nvary = [{}]\n",
+                list
+            )
+        };
         let config_toml = format!(
-            "[server]\nlisten = \"{}\"\n\n[php]\nenable = false\n\n[cache]\nenable = true\nl1_enabled = true\nl2_enabled = false\ndefault_ttl = 3600\n\n[[virtualhost]]\ndomain = \"*\"\nroot = \"{}\"\nindex = [\"index.html\"]\n",
+            "[server]\nlisten = \"{}\"\n\n[php]\nenable = false\n\n[cache]\nenable = true\nl1_enabled = true\nl2_enabled = false\ndefault_ttl = 3600\n\n[[virtualhost]]\ndomain = \"*\"\nroot = \"{}\"\nindex = [\"index.html\"]\n{}",
             addr,
-            docroot.path().to_string_lossy()
+            docroot.path().to_string_lossy(),
+            vhost_cache
         );
         std::fs::write(&config_path, config_toml).context("write config file")?;
 
@@ -212,6 +231,93 @@ async fn cache_warm_endpoint_processes_queue_and_populates_cache() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn configured_vary_header_separates_cache_variants() -> Result<()> {
+    let server = TestServer::start_with_vary(&["Accept-Encoding"]).await?;
+    let connector = HttpConnector::new();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
+
+    let path = "/catalog/a.html";
+    let gzip = [("Accept-Encoding", "gzip")];
+
+    let first = get_path_with_headers(&client, server.addr, path, &gzip).await?;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.cache_header.as_deref(), Some("MISS"));
+
+    let second = get_path_with_headers(&client, server.addr, path, &gzip).await?;
+    assert_eq!(second.cache_header.as_deref(), Some("HIT"));
+
+    // A different encoding must not be served the entry stored for gzip.
+    let other =
+        get_path_with_headers(&client, server.addr, path, &[("Accept-Encoding", "br")]).await?;
+    assert_eq!(other.cache_header.as_deref(), Some("MISS"));
+
+    // ...and storing it must not have displaced the gzip variant.
+    let again = get_path_with_headers(&client, server.addr, path, &gzip).await?;
+    assert_eq!(again.cache_header.as_deref(), Some("HIT"));
+
+    // An absent header is its own variant, not a match for any present value.
+    let absent = get_path(&client, server.addr, path).await?;
+    assert_eq!(absent.cache_header.as_deref(), Some("MISS"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn vary_values_are_normalized_before_keying() -> Result<()> {
+    let server = TestServer::start_with_vary(&["Accept-Encoding"]).await?;
+    let connector = HttpConnector::new();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
+
+    let path = "/catalog/b.html";
+
+    let first = get_path_with_headers(
+        &client,
+        server.addr,
+        path,
+        &[("Accept-Encoding", "gzip, deflate")],
+    )
+    .await?;
+    assert_eq!(first.cache_header.as_deref(), Some("MISS"));
+
+    // Same set, different order, casing and spacing — one variant, not three.
+    for value in ["deflate, gzip", "DEFLATE,GZIP", " gzip ,deflate "] {
+        let hit = get_path_with_headers(&client, server.addr, path, &[("Accept-Encoding", value)])
+            .await?;
+        assert_eq!(
+            hit.cache_header.as_deref(),
+            Some("HIT"),
+            "Accept-Encoding {:?} should reuse the gzip+deflate entry",
+            value
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn vhost_without_vary_keeps_a_single_entry() -> Result<()> {
+    let server = TestServer::start().await?;
+    let connector = HttpConnector::new();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
+
+    let path = "/catalog/a.html";
+
+    let first =
+        get_path_with_headers(&client, server.addr, path, &[("Accept-Encoding", "gzip")]).await?;
+    assert_eq!(first.cache_header.as_deref(), Some("MISS"));
+
+    let second =
+        get_path_with_headers(&client, server.addr, path, &[("Accept-Encoding", "br")]).await?;
+    assert_eq!(
+        second.cache_header.as_deref(),
+        Some("HIT"),
+        "an unconfigured vary header must not split the cache"
+    );
+
+    Ok(())
+}
+
 struct HttpResult {
     status: StatusCode,
     body: Value,
@@ -263,10 +369,23 @@ async fn get_path(
     addr: SocketAddr,
     path: &str,
 ) -> Result<PageResult> {
-    let request = Request::builder()
+    get_path_with_headers(client, addr, path, &[]).await
+}
+
+async fn get_path_with_headers(
+    client: &Client<HttpConnector, Full<Bytes>>,
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<PageResult> {
+    let mut builder = Request::builder()
         .method(Method::GET)
         .uri(format!("http://{}{}", addr, path))
-        .header("Host", "example.test")
+        .header("Host", "example.test");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
         .body(Full::new(Bytes::new()))
         .context("build page request")?;
     let response = client

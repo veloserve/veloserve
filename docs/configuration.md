@@ -228,11 +228,11 @@ exclude = [
     "/my-account/*"
 ]
 
-# Vary cache by these cookies
-# vary_cookies = ["wordpress_logged_in_*"]
-
-# Vary cache by these headers
-# vary_headers = ["Accept-Encoding", "Accept-Language"]
+# Cache a separate entry per value of these request headers.
+# Values are compared case-insensitively and order-insensitively, so
+# "gzip, deflate" and "deflate,gzip" share one entry. A request that omits a
+# listed header is its own variant.
+# vary = ["Accept-Encoding", "Accept-Language"]
 
 # -----------------------------------------------------------------------------
 # WordPress Optimization (when platform = "wordpress")
