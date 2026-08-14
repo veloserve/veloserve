@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `[virtualhost.cache] vary` is now honoured. The key has been parsed since the config module was written and is advertised by `veloserve config init` and `examples/veloserve.toml`, but the cache key was built from host, path and the `x-*` scoping headers only — no request header ever entered it. A vhost configured with `vary = ["Accept-Encoding"]` therefore stored one entry per URL and served it to every client, so whichever encoding was cached first was returned to clients that never negotiated it. Configured headers now form part of the cache key.
+
+### Notes for operators
+
+- A vhost with no `vary` configured keeps exactly the keys it has today; existing cache entries stay readable and no cold start is introduced by upgrading.
+- Values are matched case- and order-insensitively, so `gzip, deflate` and `deflate,gzip` share one entry rather than splitting the cache. Parameters are significant: `gzip;q=0` is a different variant from `gzip`, because it asks the application for a different response.
+- A request that omits a listed header is its own variant, distinct from one that sends the header empty.
+- Each header listed in `vary` multiplies the number of entries a URL can occupy. `Accept-Encoding` is cheap (a handful of values); a high-cardinality header such as `User-Agent` is not, and will dilute the hit rate.
+- `docs/configuration.md` previously documented this setting as `vary_cookies` and `vary_headers`. Neither key has ever existed — the real key is `vary`, and the docs have been corrected.
+
 ## 1.0.6 - 2026-03-08
 
 Fixes for WHM plugin visibility, API token creation, and WordPress plugin registration so Plugin + VeloServe work end-to-end on cPanel.
