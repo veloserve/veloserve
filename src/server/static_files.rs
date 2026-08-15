@@ -165,7 +165,7 @@ impl StaticFileHandler {
     }
 
     /// Guess MIME type from file extension
-    fn guess_mime_type(&self, path: &Path) -> &'static str {
+    pub(crate) fn guess_mime_type(&self, path: &Path) -> &'static str {
         let extension = path
             .extension()
             .and_then(|e| e.to_str())

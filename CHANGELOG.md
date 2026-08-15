@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `[[virtualhost]] error_pages` is now implemented. The key has been documented in `docs/configuration.md` since the config module was written, but nothing outside the config struct ever read it, so a configured 404 or 500 page was silently ignored and every site got the built-in VeloServe body.
+- The documented form, `error_pages = { 404 = "/404.html" }`, could not even be loaded: TOML table keys are strings, so they never deserialized into the `HashMap<u16, String>` the struct declared, and the server exited at startup with `invalid type: string "404", expected u16`. Status-code keys are now parsed, and a key that is not a 4xx or 5xx code is rejected with a message naming it instead of being dropped.
+
+### Notes for operators
+
+- Paths are relative to the virtual host's document root; `..` cannot escape it.
+- Only errors VeloServe generates itself are replaced. A 404 or 500 that came back from a PHP application keeps the application's own response, the way nginx leaves upstream errors alone unless told to intercept them.
+- PHP error pages are not supported — a `.php` page is refused rather than served as source. A page that is missing, is not a regular file, or is larger than 1 MiB is logged and falls back to the built-in body, so a mistyped path cannot turn one error into a worse one.
+- The `Content-Type` follows the error page's own extension. The status code is unchanged.
+
 ## 1.0.6 - 2026-03-08
 
 Fixes for WHM plugin visibility, API token creation, and WordPress plugin registration so Plugin + VeloServe work end-to-end on cPanel.
