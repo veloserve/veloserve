@@ -59,6 +59,9 @@ jobs:
       - name: Integration test (HTTP methods)
         run: cargo test --test http_methods
 
+      - name: Integration test (custom error pages)
+        run: cargo test --test error_pages
+
   security:
     name: Dependency Audit
     runs-on: ubuntu-latest

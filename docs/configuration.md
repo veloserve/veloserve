@@ -202,7 +202,12 @@ index = ["index.php", "index.html", "index.htm"]
 # PHP enabled for this vhost (overrides global)
 # php_enable = true
 
-# Custom error pages
+# Custom error pages, keyed by status code (4xx and 5xx only). Each value is a
+# path under this virtual host's document root. Only errors VeloServe generates
+# itself are replaced — a 404 or 500 produced by a PHP application keeps that
+# application's own response. PHP error pages are not supported, and a page that
+# is missing, is not a regular file or is larger than 1 MiB falls back to the
+# built-in body.
 # error_pages = { 404 = "/404.html", 500 = "/500.html" }
 
 # Access log for this vhost

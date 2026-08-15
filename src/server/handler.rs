@@ -62,6 +62,14 @@ struct CacheContext {
     ttl: Duration,
 }
 
+/// Marks a response VeloServe generated itself, so a virtual host's custom
+/// error page may replace it. Responses coming back from an application never
+/// carry it, so their bodies are left alone.
+const INTERNAL_ERROR_MARKER: &str = "x-veloserve-internal-error";
+
+/// Upper bound on a custom error page read from disk.
+const MAX_ERROR_PAGE_BYTES: u64 = 1024 * 1024;
+
 const INVALIDATION_DEDUPE_WINDOW_SECS: u64 = 15;
 const INVALIDATION_RATE_WINDOW_SECS: u64 = 60;
 const INVALIDATION_RATE_LIMIT: usize = 120;
@@ -188,7 +196,6 @@ impl RequestHandler {
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
-        let method = req.method().clone();
         let path = req.uri().path().to_string();
 
         // Health check endpoint (internal)
@@ -198,12 +205,29 @@ impl RequestHandler {
 
         // API endpoints (internal)
         if path.starts_with("/api/v1/") {
-            return self.handle_api(req).await;
+            let mut response = self.handle_api(req).await?;
+            response.headers_mut().remove(INTERNAL_ERROR_MARKER);
+            return Ok(response);
         }
 
         // Find the virtual host and document root
         let (doc_root, vhost) = self.find_vhost(&req);
         debug!("Document root: {:?}, path: {}", doc_root, path);
+
+        let response = self.handle_site_request(req, &doc_root, vhost).await?;
+
+        Ok(self.apply_error_page(response, &doc_root, vhost).await)
+    }
+
+    /// Serve a request against a virtual host's document root.
+    async fn handle_site_request(
+        &self,
+        req: Request<hyper::body::Incoming>,
+        doc_root: &Path,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> Result<Response<Full<Bytes>>> {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
 
         let cache_context = self.cache_context(&req, &path, vhost);
         if let Some(context) = &cache_context {
@@ -243,14 +267,14 @@ impl RequestHandler {
         // === NGINX/APACHE-STYLE REQUEST PROCESSING ===
 
         // Step 1: Try the exact URI as a file
-        let file_path = self.resolve_path(&doc_root, &path);
+        let file_path = self.resolve_path(doc_root, &path);
 
         if file_path.is_file() {
             // Exact file exists
             if self.is_php_file(&file_path) {
                 // PHP file - execute it
                 let response = self
-                    .execute_php(req_parts, &doc_root, &file_path, &path, "", body)
+                    .execute_php(req_parts, doc_root, &file_path, &path, "", body)
                     .await?;
                 return self
                     .finalize_response(response, cache_context.as_ref(), &method)
@@ -273,7 +297,7 @@ impl RequestHandler {
 
                     if self.is_php_file(&index_path) {
                         let response = self
-                            .execute_php(req_parts, &doc_root, &index_path, &index_uri, "", body)
+                            .execute_php(req_parts, doc_root, &index_path, &index_uri, "", body)
                             .await?;
                         return self
                             .finalize_response(response, cache_context.as_ref(), &method)
@@ -295,11 +319,11 @@ impl RequestHandler {
 
         // Step 3: Check for PHP file with PATH_INFO
         // This handles URLs like /index.php/page/1 or /blog.php/post/hello
-        if let Some(php_info) = self.resolve_php_path_info(&doc_root, &path) {
+        if let Some(php_info) = self.resolve_php_path_info(doc_root, &path) {
             let response = self
                 .execute_php(
                     req_parts,
-                    &doc_root,
+                    doc_root,
                     &php_info.script_filename,
                     &php_info.script_name,
                     &php_info.path_info,
@@ -324,7 +348,7 @@ impl RequestHandler {
                 let response = self
                     .execute_php(
                         req_parts,
-                        &doc_root,
+                        doc_root,
                         &front_controller,
                         "/index.php",
                         &path,
@@ -470,6 +494,11 @@ impl RequestHandler {
         let mut content_type_set = false;
         // Headers is a Vec to support multiple headers with same name (e.g., Set-Cookie)
         for (name, value) in &resp.headers {
+            // A script must not be able to set VeloServe's internal marker and
+            // have its own error body swapped for the virtual host's page.
+            if name.eq_ignore_ascii_case(INTERNAL_ERROR_MARKER) {
+                continue;
+            }
             if name.eq_ignore_ascii_case("content-type") {
                 content_type_set = true;
             }
@@ -1485,6 +1514,78 @@ impl RequestHandler {
 
     // === Response Helpers ===
 
+    /// Replace a server-generated error body with the virtual host's
+    /// `error_pages` entry for that status code.
+    ///
+    /// Only responses VeloServe built itself are eligible: a 404 or a 500 that
+    /// came out of a PHP application keeps the application's own body, the way
+    /// nginx leaves upstream errors alone unless told to intercept them.
+    ///
+    /// Any failure to read the configured page is logged and falls back to the
+    /// built-in body, so a mistyped path cannot turn an error into a worse one.
+    async fn apply_error_page(
+        &self,
+        mut response: Response<Full<Bytes>>,
+        doc_root: &Path,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> Response<Full<Bytes>> {
+        if response
+            .headers_mut()
+            .remove(INTERNAL_ERROR_MARKER)
+            .is_none()
+        {
+            return response;
+        }
+
+        let status = response.status();
+        let Some(configured) = vhost.and_then(|v| v.error_pages.get(&status.as_u16())) else {
+            return response;
+        };
+
+        // Paths are resolved under the document root, so `..` cannot escape it.
+        let page_path = self.resolve_path(doc_root, configured);
+
+        // Serving a PHP error page as a static file would hand out its source,
+        // and executing it here would re-enter the request pipeline.
+        if self.is_php_file(&page_path) {
+            warn!(
+                "Ignoring custom error page for {}: PHP error pages are not supported ({})",
+                status.as_u16(),
+                configured
+            );
+            return response;
+        }
+
+        let body = match read_error_page(&page_path).await {
+            Ok(body) => body,
+            Err(e) => {
+                warn!(
+                    "Custom error page for {} is unusable ({}): {}",
+                    status.as_u16(),
+                    page_path.display(),
+                    e
+                );
+                return response;
+            }
+        };
+
+        debug!(
+            "Serving custom error page {} for status {}",
+            page_path.display(),
+            status.as_u16()
+        );
+
+        let content_type = self.static_handler.guess_mime_type(&page_path);
+        let (mut parts, _) = response.into_parts();
+        parts
+            .headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        // hyper derives the length from the new body.
+        parts.headers.remove(CONTENT_LENGTH);
+
+        Response::from_parts(parts, Full::new(Bytes::from(body)))
+    }
+
     fn health_check(&self) -> Result<Response<Full<Bytes>>> {
         Response::builder()
             .status(StatusCode::OK)
@@ -1510,6 +1611,7 @@ impl RequestHandler {
             .status(StatusCode::NOT_FOUND)
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Server", crate::SERVER_NAME)
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1533,6 +1635,7 @@ impl RequestHandler {
             .status(StatusCode::FORBIDDEN)
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Server", crate::SERVER_NAME)
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1543,6 +1646,7 @@ impl RequestHandler {
             .header("Content-Type", "text/plain")
             .header("Server", crate::SERVER_NAME)
             .header("Allow", "GET, HEAD, POST")
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from("Method Not Allowed")))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1566,6 +1670,7 @@ impl RequestHandler {
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Server", crate::SERVER_NAME)
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1687,4 +1792,63 @@ fn now_epoch_secs() -> u64 {
 
 fn generate_request_id() -> String {
     format!("inv-{}", now_epoch_secs())
+}
+
+/// Read a custom error page, rejecting anything that is not a small regular file.
+async fn read_error_page(path: &Path) -> Result<Vec<u8>> {
+    let metadata = tokio::fs::metadata(path).await?;
+
+    if !metadata.is_file() {
+        return Err(anyhow!("not a regular file"));
+    }
+
+    if metadata.len() > MAX_ERROR_PAGE_BYTES {
+        return Err(anyhow!(
+            "{} bytes exceeds the {} byte limit",
+            metadata.len(),
+            MAX_ERROR_PAGE_BYTES
+        ));
+    }
+
+    Ok(tokio::fs::read(path).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_error_page_reads_a_regular_file() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let page = dir.path().join("404.html");
+        std::fs::write(&page, "<h1>gone</h1>").expect("write page");
+
+        let body = read_error_page(&page).await.expect("read page");
+        assert_eq!(body, b"<h1>gone</h1>");
+    }
+
+    #[tokio::test]
+    async fn read_error_page_rejects_a_missing_file() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+
+        assert!(read_error_page(&dir.path().join("nope.html"))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_error_page_rejects_a_directory() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+
+        assert!(read_error_page(dir.path()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_error_page_rejects_an_oversized_file() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let page = dir.path().join("500.html");
+        std::fs::write(&page, vec![b'x'; MAX_ERROR_PAGE_BYTES as usize + 1]).expect("write page");
+
+        assert!(read_error_page(&page).await.is_err());
+    }
 }
