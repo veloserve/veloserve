@@ -71,14 +71,29 @@ impl ResolvesServerCert for VeloServeCertResolver {
     }
 }
 
+/// ALPN protocols advertised on the TLS listener, most preferred first.
+///
+/// A client only asks for HTTP/2 if the server offers `h2` in ALPN. With no
+/// advertisement rustls negotiates nothing, every HTTPS connection falls back
+/// to HTTP/1.1, and the HTTP/2 code path is unreachable no matter what the
+/// server can do.
+pub const ALPN_PROTOCOLS: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// Advertise the protocols in [`ALPN_PROTOCOLS`] on a rustls server config.
+fn apply_alpn(tls_config: &mut ServerConfig) {
+    tls_config.alpn_protocols = ALPN_PROTOCOLS.iter().map(|p| p.to_vec()).collect();
+}
+
 pub fn build_tls_config(config: &Config) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     let resolver = VeloServeCertResolver::from_config(config)?;
 
-    let tls_config =
+    let mut tls_config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver));
+
+    apply_alpn(&mut tls_config);
 
     Ok(tls_config)
 }
@@ -124,4 +139,61 @@ pub fn can_enable_tls(config: &Config) -> bool {
                 .as_ref()
                 .map_or(false, |p| Path::new(p).exists())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A resolver that never produces a certificate, so a `ServerConfig` can be
+    /// built in a test without any cert or key on disk.
+    #[derive(Debug)]
+    struct NoCerts;
+
+    impl ResolvesServerCert for NoCerts {
+        fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            None
+        }
+    }
+
+    fn test_config() -> ServerConfig {
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions are supported")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(NoCerts))
+    }
+
+    #[test]
+    fn rustls_advertises_nothing_by_default() {
+        // The reason HTTP/2 was never negotiated: rustls does not offer ALPN
+        // unless it is told to. If this ever stops holding, `apply_alpn` is
+        // no longer load-bearing and the test below should say why.
+        assert!(test_config().alpn_protocols.is_empty());
+    }
+
+    #[test]
+    fn apply_alpn_offers_h2_before_http11() {
+        let mut tls_config = test_config();
+        apply_alpn(&mut tls_config);
+
+        assert_eq!(
+            tls_config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "h2 must come first: rustls picks the server's most preferred match"
+        );
+    }
+
+    #[test]
+    fn advertised_protocols_are_the_ones_the_server_can_serve() {
+        // Advertising a protocol the accept loop cannot dispatch would leave the
+        // client speaking something the server does not answer.
+        for proto in ALPN_PROTOCOLS {
+            assert!(
+                proto == b"h2" || proto == b"http/1.1",
+                "unhandled ALPN protocol advertised: {:?}",
+                std::str::from_utf8(proto)
+            );
+        }
+    }
 }
