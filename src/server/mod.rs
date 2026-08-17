@@ -4,12 +4,14 @@
 
 mod cache_warmer;
 mod handler;
+mod metrics;
 mod router;
 mod static_files;
 pub mod tls;
 
 pub use cache_warmer::{CacheWarmer, WarmRequestPayload};
 pub use handler::RequestHandler;
+pub use metrics::{ServerMetrics, SERVER_METRICS};
 pub use router::Router;
 pub use static_files::StaticFileHandler;
 
