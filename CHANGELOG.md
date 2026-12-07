@@ -6,6 +6,7 @@
 
 - Fixed a path traversal that let any unauthenticated request read **and execute** files outside the virtual host's document root. `resolve_path` stripped the leading `/` before percent-decoding, so an encoded separator (`/%2Fetc%2Fpasswd`) decoded into a root component afterwards and `Path::join` discarded the document root entirely. On shared hosting that meant reading — and, for a `.php` target, running — another tenant's files. Request paths are now decoded first and reduced to their normal components only, and the resolved path is checked against the canonicalized document root before anything is served or executed.
 - As part of that check, a symlink under the document root that points outside it is no longer followed; such a request now returns 403 instead of serving the target.
+- The same check now covers directory index files and the front-controller `index.php`, so a symlinked `index.html` inside a directory under the root can no longer point at another tenant's file.
 
 ---
 

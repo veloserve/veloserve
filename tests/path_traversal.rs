@@ -43,6 +43,19 @@ impl TestServer {
         std::os::unix::fs::symlink(outside.path(), docroot.path().join("escape"))
             .context("create escape symlink")?;
 
+        // A real directory whose index file is a symlink out of the root: the
+        // directory passes containment, so the index file must be checked too.
+        #[cfg(unix)]
+        {
+            let linked_index_dir = docroot.path().join("linked-index");
+            std::fs::create_dir(&linked_index_dir).context("create linked-index dir")?;
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                linked_index_dir.join("index.html"),
+            )
+            .context("create symlinked index file")?;
+        }
+
         let addr = reserve_local_addr().context("reserve local port")?;
 
         let config_dir = tempfile::tempdir().context("create temp config dir")?;
@@ -105,6 +118,7 @@ async fn refuses_to_serve_files_outside_the_document_root() -> Result<()> {
     let uris = {
         let mut uris = uris;
         uris.push("/escape/secret.txt".to_string());
+        uris.push("/linked-index/".to_string());
         uris
     };
 
