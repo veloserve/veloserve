@@ -150,7 +150,7 @@ Once the server is running, try these endpoints:
 |----------|-------------|
 | `/` | Static HTML welcome page |
 | `/health` | Health check (returns "OK") |
-| `/api/v1/status` | Server status JSON |
+| `/api/v1/status` | Server status JSON (requires an API token) |
 | `/index.php` | PHP test page |
 | `/info.php` | PHP configuration info |
 
@@ -249,8 +249,12 @@ make run
 
 # Test
 curl http://localhost:8080/health
-curl http://localhost:8080/api/v1/status
 curl http://localhost:8080/index.php
+
+# The control API needs a token (see "REST API" below)
+export VELOSERVE_API_TOKEN="a-generated-secret"
+curl -H "Authorization: Bearer $VELOSERVE_API_TOKEN" \
+  http://localhost:8080/api/v1/status
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed development instructions.
@@ -608,6 +612,26 @@ vary = ["Accept-Encoding", "Cookie"]
 ## 🛠️ API & Management
 
 ### REST API
+
+The `/api/v1/*` control API purges caches, queues crawls and registers sites, so
+it requires a bearer token. Set one in `veloserve.toml`:
+
+```toml
+[api]
+tokens = ["a-generated-secret"]
+```
+
+On cPanel the WHM plugin manages this list (*WHM → VeloServe → Settings → API
+Tokens*). You can also export `VELOSERVE_API_TOKEN`, which is accepted alongside
+the configured list and keeps the secret out of a world-readable config file. **Until a token is configured, every
+`/api/v1/*` request is refused with `503`** — the API is served on the same
+listener as your sites, so it cannot be left open. Requests without a matching
+token get `401`. `/health` and `/healthz` stay public.
+
+```bash
+curl -H "Authorization: Bearer $VELOSERVE_API_TOKEN" \
+  http://127.0.0.1:8080/api/v1/status
+```
 
 ```bash
 # Cache management
