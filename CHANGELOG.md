@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Fixed a path traversal that let any unauthenticated request read **and execute** files outside the virtual host's document root. `resolve_path` stripped the leading `/` before percent-decoding, so an encoded separator (`/%2Fetc%2Fpasswd`) decoded into a root component afterwards and `Path::join` discarded the document root entirely. On shared hosting that meant reading — and, for a `.php` target, running — another tenant's files. Request paths are now decoded first and reduced to their normal components only, and the resolved path is checked against the canonicalized document root before anything is served or executed.
+- As part of that check, a symlink under the document root that points outside it is no longer followed; such a request now returns 403 instead of serving the target.
+
+---
+
 ## 1.0.6 - 2026-03-08
 
 Fixes for WHM plugin visibility, API token creation, and WordPress plugin registration so Plugin + VeloServe work end-to-end on cPanel.

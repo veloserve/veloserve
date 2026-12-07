@@ -40,6 +40,9 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Integration test (path traversal)
+        run: cargo test --test path_traversal
+
   security:
     name: Dependency Audit
     runs-on: ubuntu-latest
