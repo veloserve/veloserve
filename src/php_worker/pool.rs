@@ -154,7 +154,9 @@ fn run_php(
     // `server_vars` is caller-supplied. Passing it through wholesale would let
     // a caller set LD_PRELOAD, PHPRC or PHP_INI_SCAN_DIR and execute its own
     // code as the vephp user regardless of which script it is allowed to run.
-    for (key, value) in sandbox::sanitize_server_vars(&request.server_vars) {
+    // `php_cgi_env` also pins SCRIPT_FILENAME to `script`: php-cgi in CGI mode
+    // runs that file, not its argv path.
+    for (key, value) in sandbox::php_cgi_env(&request.server_vars, script) {
         cmd.env(key, value);
     }
 

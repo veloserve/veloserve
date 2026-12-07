@@ -176,6 +176,27 @@ pub fn sanitize_server_vars(vars: &HashMap<String, String>) -> Vec<(&String, &St
         .collect()
 }
 
+/// The environment to run `script` under: the caller's forwardable variables,
+/// with `SCRIPT_FILENAME` pinned to the sandbox-validated script.
+///
+/// In CGI mode (`REDIRECT_STATUS` set) php-cgi executes the file named by
+/// `SCRIPT_FILENAME`, or failing that `PATH_TRANSLATED`, rather than its argv
+/// path. A caller-chosen `SCRIPT_FILENAME` would therefore run any file on
+/// disk after the sandbox had approved a different one. Pinning it here makes
+/// the validated path the only one php-cgi can pick; with it set,
+/// `PATH_TRANSLATED` is plain request data again and is left alone.
+pub fn php_cgi_env(vars: &HashMap<String, String>, script: &Path) -> Vec<(String, String)> {
+    sanitize_server_vars(vars)
+        .into_iter()
+        .filter(|(name, _)| name.as_str() != "SCRIPT_FILENAME")
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .chain(std::iter::once((
+            "SCRIPT_FILENAME".to_string(),
+            script.to_string_lossy().into_owned(),
+        )))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +366,45 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!(kept.contains(&"REQUEST_METHOD"));
         assert!(kept.contains(&"HTTP_ACCEPT"));
+    }
+
+    /// Regression: the sandbox validated `script_path`, but php-cgi in CGI
+    /// mode ran whatever the caller put in `SCRIPT_FILENAME` instead.
+    #[test]
+    fn php_cgi_env_pins_script_filename_to_the_validated_script() {
+        let mut vars = HashMap::new();
+        vars.insert("REDIRECT_STATUS".to_string(), "200".to_string());
+        vars.insert(
+            "SCRIPT_FILENAME".to_string(),
+            "/home/other/evil.php".to_string(),
+        );
+        vars.insert(
+            "PATH_TRANSLATED".to_string(),
+            "/var/www/site/extra".to_string(),
+        );
+
+        let env = php_cgi_env(&vars, Path::new("/var/www/site/index.php"));
+
+        let script_filenames: Vec<&str> = env
+            .iter()
+            .filter(|(name, _)| name == "SCRIPT_FILENAME")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(script_filenames, vec!["/var/www/site/index.php"]);
+        assert!(env
+            .iter()
+            .any(|(name, value)| name == "PATH_TRANSLATED" && value == "/var/www/site/extra"));
+    }
+
+    #[test]
+    fn php_cgi_env_sets_script_filename_when_the_caller_omits_it() {
+        let env = php_cgi_env(&HashMap::new(), Path::new("/var/www/site/index.php"));
+        assert_eq!(
+            env,
+            vec![(
+                "SCRIPT_FILENAME".to_string(),
+                "/var/www/site/index.php".to_string()
+            )]
+        );
     }
 }
