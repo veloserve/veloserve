@@ -5,6 +5,12 @@ listen = "0.0.0.0:8080"
 workers = "auto"
 max_connections = 1000
 
+# The /api/v1/* control API refuses every request until a token is configured.
+# On cPanel the WHM plugin manages this list; standalone, prefer exporting
+# VELOSERVE_API_TOKEN over writing the secret into this file.
+# [api]
+# tokens = ["replace-with-a-generated-secret"]
+
 [php]
 mode = "embed"
 embed_stack_limit = "512M"

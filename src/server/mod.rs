@@ -29,7 +29,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// VeloServe HTTP Server
 pub struct Server {
@@ -69,6 +69,16 @@ impl Server {
             self.php_pool.start().await?;
         }
         self.warmer.start();
+
+        if self.config.api.is_enabled() {
+            info!("Control API enabled on /api/v1/* (bearer token required)");
+        } else {
+            warn!(
+                "Control API disabled: /api/v1/* will refuse every request until \
+                 [api] tokens is set in veloserve.toml or {} is exported",
+                crate::config::API_TOKEN_ENV_VAR
+            );
+        }
 
         let http_listener = TcpListener::bind(addr).await?;
         info!("Server listening on http://{}", addr);

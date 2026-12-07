@@ -217,9 +217,10 @@ curl http://localhost:8080/health
 # Test static file serving
 curl http://localhost:8080/
 
-# Test API endpoints
-curl http://localhost:8080/api/v1/status
-curl http://localhost:8080/api/v1/cache/stats
+# Test API endpoints (needs [api] tokens or $VELOSERVE_API_TOKEN;
+# without one the control API answers 503 by design)
+curl -H "Authorization: Bearer $VELOSERVE_API_TOKEN" http://localhost:8080/api/v1/status
+curl -H "Authorization: Bearer $VELOSERVE_API_TOKEN" http://localhost:8080/api/v1/cache/stats
 
 # Test with headers
 curl -I http://localhost:8080/

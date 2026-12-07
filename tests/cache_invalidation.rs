@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+/// Obviously-fake credential for the gated `/api/v1/*` control API.
+const TEST_API_TOKEN: &str = "integration-test-token";
+
 struct TestServer {
     addr: SocketAddr,
     _docroot: TempDir,
@@ -33,8 +36,9 @@ impl TestServer {
         let config_dir = tempfile::tempdir().context("create temp config dir")?;
         let config_path = config_dir.path().join("veloserve.toml");
         let config_toml = format!(
-            "[server]\nlisten = \"{}\"\n\n[php]\nenable = false\n\n[cache]\nenable = true\nl1_enabled = true\nl2_enabled = false\ndefault_ttl = 3600\n\n[[virtualhost]]\ndomain = \"*\"\nroot = \"{}\"\nindex = [\"index.html\"]\n",
+            "[server]\nlisten = \"{}\"\n\n[api]\ntokens = [\"{}\"]\n\n[php]\nenable = false\n\n[cache]\nenable = true\nl1_enabled = true\nl2_enabled = false\ndefault_ttl = 3600\n\n[[virtualhost]]\ndomain = \"*\"\nroot = \"{}\"\nindex = [\"index.html\"]\n",
             addr,
+            TEST_API_TOKEN,
             docroot.path().to_string_lossy()
         );
         std::fs::write(&config_path, config_toml).context("write config file")?;
@@ -42,6 +46,9 @@ impl TestServer {
         let child = Command::new(env!("CARGO_BIN_EXE_veloserve"))
             .arg("--config")
             .arg(&config_path)
+            // A developer's own exported token would be accepted alongside the
+            // one above; drop it so the test exercises exactly what it configures.
+            .env_remove("VELOSERVE_API_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -234,6 +241,7 @@ async fn post_json(
         .uri(format!("http://{}{}", addr, path))
         .header("Host", "example.test")
         .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", TEST_API_TOKEN))
         .header("x-veloserve-request-id", "test-request");
 
     for (name, value) in headers {
@@ -299,6 +307,7 @@ async fn get_json(
         .method(Method::GET)
         .uri(format!("http://{}{}", addr, path))
         .header("Host", "example.test")
+        .header("Authorization", format!("Bearer {}", TEST_API_TOKEN))
         .body(Full::new(Bytes::new()))
         .context("build json GET request")?;
     let response = client

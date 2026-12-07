@@ -88,21 +88,30 @@ veloserve cache warm --urls /root/cache-warm-urls.txt
 
 ## Cache API Operations
 
+The control API requires one of the server's bearer tokens. Create one in *WHM →
+VeloServe → Settings → API Tokens* (which writes `[api] tokens` in
+`veloserve.toml` and reloads the server), or export `VELOSERVE_API_TOKEN`.
+Without any token every `/api/v1/*` request is refused with `503`, and a wrong
+token gets `401`.
+
 ```bash
+export VELOSERVE_API_TOKEN="a-generated-secret"
+AUTH="Authorization: Bearer $VELOSERVE_API_TOKEN"
+
 # Show runtime cache config + vhost rules
-curl -s http://127.0.0.1:8080/api/v1/cache/config | jq .
+curl -s -H "$AUTH" http://127.0.0.1:8080/api/v1/cache/config | jq .
 
 # Show cache stats
-curl -s http://127.0.0.1:8080/api/v1/cache/stats | jq .
+curl -s -H "$AUTH" http://127.0.0.1:8080/api/v1/cache/stats | jq .
 
 # Purge all cache
-curl -s -X POST http://127.0.0.1:8080/api/v1/cache/purge | jq .
+curl -s -H "$AUTH" -X POST http://127.0.0.1:8080/api/v1/cache/purge | jq .
 
 # Purge by domain
-curl -s -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=example.com" | jq .
+curl -s -H "$AUTH" -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=example.com" | jq .
 
 # Purge single page
-curl -s -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=example.com&path=/shop" | jq .
+curl -s -H "$AUTH" -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=example.com&path=/shop" | jq .
 ```
 
 ## PHP Information
