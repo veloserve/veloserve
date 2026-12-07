@@ -30,7 +30,10 @@ enable = true
 # PHP execution mode: "cgi" (default), "socket" (vephp worker), or "embed"
 #   cgi    - Spawns php-cgi per request. Simple, portable.
 #   socket - Connects to persistent vephp worker via Unix socket (like lsphp).
-#            Start vephp first: vephp -s /run/veloserve/php.sock
+#            Start vephp first, naming the document roots it may execute from:
+#              vephp -s /run/veloserve/php.sock --docroot /var/www
+#            vephp creates the socket mode 0660, so the user VeloServe runs as
+#            must be in the socket's group.
 #   embed  - PHP linked directly via FFI (requires --features php-embed build).
 mode = "cgi"
 
