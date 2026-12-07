@@ -180,7 +180,7 @@ impl PhpPool {
                     self.available.store(true, Ordering::SeqCst);
                 } else {
                     warn!(
-                        "vephp socket not found at {}. Start vephp first: vephp -s {}",
+                        "vephp socket not found at {}. Start vephp first: vephp -s {} --docroot <document root>",
                         socket_path, socket_path
                     );
                     self.available.store(false, Ordering::SeqCst);
