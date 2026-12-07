@@ -671,9 +671,43 @@ pub struct VirtualHostConfig {
     #[serde(default = "default_index_files")]
     pub index: Vec<String>,
 
-    /// Error pages
-    #[serde(default)]
+    /// Error pages, keyed by HTTP status code: `{ 404 = "/404.html" }`
+    #[serde(default, deserialize_with = "deserialize_error_pages")]
     pub error_pages: std::collections::HashMap<u16, String>,
+}
+
+/// Deserialize `error_pages` from TOML.
+///
+/// TOML table keys are always strings, so `404 = "/404.html"` arrives as the
+/// string `"404"` and cannot map straight onto `u16`. Parse it here and reject
+/// anything that is not a status code, rather than silently dropping the entry.
+fn deserialize_error_pages<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<u16, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let raw = std::collections::HashMap::<String, String>::deserialize(deserializer)?;
+    let mut pages = std::collections::HashMap::with_capacity(raw.len());
+
+    for (status, page) in raw {
+        let code: u16 = status.parse().map_err(|_| {
+            D::Error::custom(format!("error_pages key '{}' is not a number", status))
+        })?;
+
+        if !(400..=599).contains(&code) {
+            return Err(D::Error::custom(format!(
+                "error_pages key '{}' is not a 4xx or 5xx status code",
+                status
+            )));
+        }
+
+        pages.insert(code, page);
+    }
+
+    Ok(pages)
 }
 
 fn default_index_files() -> Vec<String> {
@@ -962,5 +996,59 @@ mod tests {
             ssl.protocol_versions().unwrap(),
             vec![TlsVersion::Tls12, TlsVersion::Tls13]
         );
+    }
+
+    #[test]
+    fn test_parse_error_pages() {
+        let toml = r#"
+            [[virtualhost]]
+            domain = "example.com"
+            root = "/var/www/html"
+            error_pages = { 404 = "/404.html", 500 = "/500.html" }
+        "#;
+
+        let config = Config::from_str(toml).unwrap();
+        let vhost = &config.virtualhost[0];
+        assert_eq!(
+            vhost.error_pages.get(&404).map(String::as_str),
+            Some("/404.html")
+        );
+        assert_eq!(
+            vhost.error_pages.get(&500).map(String::as_str),
+            Some("/500.html")
+        );
+    }
+
+    #[test]
+    fn test_error_pages_default_to_empty() {
+        let toml = r#"
+            [[virtualhost]]
+            domain = "example.com"
+            root = "/var/www/html"
+        "#;
+
+        let config = Config::from_str(toml).unwrap();
+        assert!(config.virtualhost[0].error_pages.is_empty());
+    }
+
+    #[test]
+    fn test_error_pages_reject_invalid_status_codes() {
+        for key in ["notanumber", "200", "999"] {
+            let toml = format!(
+                r#"
+                [[virtualhost]]
+                domain = "example.com"
+                root = "/var/www/html"
+                error_pages = {{ {} = "/page.html" }}
+                "#,
+                key
+            );
+
+            assert!(
+                Config::from_str(&toml).is_err(),
+                "error_pages key '{}' should be rejected",
+                key
+            );
+        }
     }
 }

@@ -49,6 +49,9 @@ jobs:
       - name: Integration test (request timeout)
         run: cargo test --test request_timeout
 
+      - name: Integration test (custom error pages)
+        run: cargo test --test error_pages
+
   security:
     name: Dependency Audit
     runs-on: ubuntu-latest

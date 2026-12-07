@@ -121,6 +121,10 @@ root = "/var/www/wordpress"
 platform = "wordpress"
 index = ["index.php", "index.html"]
 
+# Custom error pages for errors VeloServe generates itself, keyed by status
+# code. Paths are relative to this virtual host's document root.
+# error_pages = { 404 = "/404.html", 500 = "/500.html" }
+
 [virtualhost.cache]
 enable = true
 ttl = 7200
