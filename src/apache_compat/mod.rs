@@ -176,4 +176,116 @@ mod tests {
             Some(PathBuf::from("/etc/ssl/certs/example.crt"))
         );
     }
+
+    #[test]
+    fn test_each_vhost_keeps_its_own_directives() {
+        let config = r#"
+<VirtualHost *:80>
+    ServerName first.example.com
+    DocumentRoot /var/www/first
+</VirtualHost>
+
+<VirtualHost *:80>
+    ServerName second.example.com
+    DocumentRoot /var/www/second
+</VirtualHost>
+"#;
+
+        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        assert_eq!(apache_config.virtual_hosts.len(), 2);
+
+        let first = &apache_config.virtual_hosts[0];
+        assert_eq!(first.server_names, vec!["first.example.com".to_string()]);
+        assert_eq!(first.document_root, Some(PathBuf::from("/var/www/first")));
+
+        let second = &apache_config.virtual_hosts[1];
+        assert_eq!(second.server_names, vec!["second.example.com".to_string()]);
+        assert_eq!(second.document_root, Some(PathBuf::from("/var/www/second")));
+    }
+
+    #[test]
+    fn test_vhost_nested_in_ifmodule_is_collected() {
+        let config = r#"
+<IfModule mod_ssl.c>
+<VirtualHost *:443>
+    ServerName nested.example.com
+    DocumentRoot /var/www/nested
+    <Directory /var/www/nested>
+        AllowOverride All
+    </Directory>
+</VirtualHost>
+</IfModule>
+"#;
+
+        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        assert_eq!(apache_config.virtual_hosts.len(), 1);
+
+        let vhost = apache_config
+            .get_vhost("nested.example.com")
+            .expect("nested vhost is found by name");
+        assert_eq!(vhost.document_root, Some(PathBuf::from("/var/www/nested")));
+        assert_eq!(vhost.port, 443);
+    }
+
+    #[test]
+    fn test_unsupported_block_content_does_not_leak_into_the_vhost() {
+        // <Location> is not a block type the converter understands; its body must
+        // not be applied to the enclosing VirtualHost.
+        let config = r#"
+<VirtualHost *:80>
+    ServerName example.com
+    DocumentRoot /var/www/html
+    <Location /admin>
+        DocumentRoot /var/www/admin
+    </Location>
+</VirtualHost>
+"#;
+
+        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        let vhost = &apache_config.virtual_hosts[0];
+
+        assert_eq!(vhost.document_root, Some(PathBuf::from("/var/www/html")));
+    }
+
+    #[test]
+    fn test_unclosed_block_is_rejected() {
+        let config = r#"
+<VirtualHost *:80>
+    ServerName example.com
+"#;
+
+        let err = ApacheConfig::from_str(config).expect_err("unclosed block is a syntax error");
+        assert!(matches!(err, ApacheParseError::UnclosedBlock));
+    }
+
+    #[test]
+    fn test_stray_closing_tag_is_rejected() {
+        let config = r#"
+<VirtualHost *:80>
+    ServerName example.com
+</Directory>
+</VirtualHost>
+"#;
+
+        let err = ApacheConfig::from_str(config).expect_err("mismatched tag is a syntax error");
+        assert!(matches!(err, ApacheParseError::SyntaxError { line: 4, .. }));
+    }
+
+    #[test]
+    fn test_converted_toml_carries_the_parsed_vhost() {
+        // Mirrors what `veloserve config convert-apache --vhosts-only` emits.
+        let config = r#"
+<VirtualHost *:80>
+    ServerName example.com
+    ServerAlias www.example.com
+    DocumentRoot /var/www/html
+</VirtualHost>
+"#;
+
+        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        let toml = ApacheToVeloServeConverter::new().to_toml_vhosts_only(&apache_config);
+
+        assert!(toml.contains("domain = \"example.com\""), "{toml}");
+        assert!(toml.contains("root = \"/var/www/html\""), "{toml}");
+    }
 }
