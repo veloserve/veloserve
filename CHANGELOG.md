@@ -8,6 +8,32 @@
 - As part of that check, a symlink under the document root that points outside it is no longer followed; such a request now returns 403 instead of serving the target.
 - The same check now covers directory index files and the front-controller `index.php`, so a symlinked `index.html` inside a directory under the root can no longer point at another tenant's file.
 
+### VeloServe server
+
+- **Security: the `/api/v1/*` control API now requires a bearer token.** It was
+  routed on path prefix alone and dispatched all eight of its routes without
+  checking any credential, on the same public listener that serves customer
+  sites. A bare `GET https://any-site/api/v1/cache/purge` from anywhere on the
+  internet dropped the entire shared cache for every tenant on the box; `warm`
+  let an anonymous caller queue arbitrary crawls, `wordpress/register` let anyone
+  register a site, and `status` / `cache/config` handed out the server
+  configuration (including `redis_url`) to whoever asked.
+- Tokens are read from `[api] tokens` — the block the WHM plugin has been writing
+  since 1.0.6 and the server never read — so tokens already issued in *WHM →
+  VeloServe → Settings* start working with no migration. `VELOSERVE_API_TOKEN` is
+  accepted alongside that list for standalone deployments that would rather not
+  put the secret in a config file. Presented tokens are compared in constant time
+  against every configured token.
+- **Breaking for unconfigured servers, deliberately:** with no token configured
+  anywhere the control API refuses every request with `503` rather than serving
+  it anonymously, and logs a warning at startup. A request with a missing or
+  wrong token gets `401` with `WWW-Authenticate: Bearer`. `/health`, `/healthz`
+  and all site content are unaffected.
+- The WordPress plugin already sent `Authorization: Bearer <api_token>`, so
+  filling in its existing **API Token** setting is all that is needed on that
+  side. `veloserve cache warm` gained `--api-token` and falls back to
+  `VELOSERVE_API_TOKEN`.
+
 ---
 
 ## 1.0.6 - 2026-03-08

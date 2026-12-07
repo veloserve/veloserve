@@ -14,7 +14,9 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE, WWW_AUTHENTICATE,
+};
 use hyper::http::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use once_cell::sync::Lazy;
@@ -644,12 +646,21 @@ impl RequestHandler {
     }
 
     /// Handle API requests
+    ///
+    /// Every route here is privileged — purging caches, queueing crawls,
+    /// registering sites, and reading back the server configuration — and the
+    /// control API shares the public listener with customer sites, so the
+    /// credential is checked before any route is dispatched.
     async fn handle_api(
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
         let path = req.uri().path().to_string();
         let method = req.method().clone();
+
+        if let Err(rejection) = self.authorize_api_request(req.headers()) {
+            return self.api_auth_response(&method, &path, rejection);
+        }
 
         if method == Method::GET && path == "/api/v1/status" {
             return self.api_status();
@@ -1600,6 +1611,71 @@ impl RequestHandler {
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
 
+    /// Check the control-API credential on an `/api/v1/*` request
+    ///
+    /// Fails closed: with no token configured there is no credential a caller
+    /// could present, so every request is refused rather than served anonymously.
+    fn authorize_api_request(&self, headers: &HeaderMap) -> Result<(), ApiAuthRejection> {
+        let presented = bearer_token(headers);
+
+        // Every configured token is compared, with no early exit, so the time
+        // taken does not reveal which token matched or how many are configured.
+        let mut configured = false;
+        let mut matched = false;
+        for expected in self.config.api.accepted_tokens() {
+            configured = true;
+            if let Some(presented) = presented {
+                matched |= constant_time_eq(presented.as_bytes(), expected.as_bytes());
+            }
+        }
+
+        if !configured {
+            return Err(ApiAuthRejection::NotConfigured);
+        }
+        if matched {
+            Ok(())
+        } else {
+            Err(ApiAuthRejection::Unauthorized)
+        }
+    }
+
+    /// Build the refusal for an unauthorized control-API request
+    fn api_auth_response(
+        &self,
+        method: &Method,
+        path: &str,
+        rejection: ApiAuthRejection,
+    ) -> Result<Response<Full<Bytes>>> {
+        match rejection {
+            ApiAuthRejection::NotConfigured => {
+                warn!(
+                    "refused {} {}: control API has no tokens configured (set [api] tokens or {})",
+                    method,
+                    path,
+                    crate::config::API_TOKEN_ENV_VAR
+                );
+                self.json_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "control API is disabled: no API tokens are configured on this server",
+                    None,
+                )
+            }
+            ApiAuthRejection::Unauthorized => {
+                warn!("refused {} {}: missing or invalid API token", method, path);
+                let mut response = self.json_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "control API requires a valid `Authorization: Bearer <token>` header",
+                    None,
+                )?;
+                response.headers_mut().insert(
+                    WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Bearer realm=\"veloserve-api\""),
+                );
+                Ok(response)
+            }
+        }
+    }
+
     fn json_error_response(
         &self,
         status: StatusCode,
@@ -1658,6 +1734,43 @@ fn is_within_doc_root(doc_root: &Path, resolved: &Path) -> bool {
         // guess at what the target is relative to.
         Err(_) => false,
     }
+}
+
+/// Why a control-API request was refused
+enum ApiAuthRejection {
+    /// No token is configured, so the control API is unusable by anyone
+    NotConfigured,
+    /// A token is configured, but the request did not present a matching one
+    Unauthorized,
+}
+
+/// Extract the credential from an `Authorization: Bearer <token>` header
+///
+/// The WordPress plugin already sends this shape, so the server is meeting a
+/// contract its clients implement rather than defining a new one.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Compare two secrets without leaking their common prefix through timing
+///
+/// Length is compared eagerly — that only reveals how long the token is, which
+/// an attacker gains nothing from — but equal-length candidates are always
+/// compared in full.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 fn normalize_domain(raw: &str) -> Result<String> {
@@ -1745,9 +1858,59 @@ fn generate_request_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_within_doc_root, normalize_request_path};
-    use std::path::{Path, PathBuf};
+    use super::*;
 
+    fn headers_with_authorization(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn bearer_token_reads_the_credential() {
+        let headers = headers_with_authorization("Bearer s3cret");
+        assert_eq!(bearer_token(&headers), Some("s3cret"));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        // curl, WordPress and hand-written clients all disagree on casing.
+        for value in ["bearer s3cret", "BEARER s3cret", "BeArEr s3cret"] {
+            assert_eq!(
+                bearer_token(&headers_with_authorization(value)),
+                Some("s3cret")
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_token_rejects_other_schemes_and_empty_credentials() {
+        for value in ["Basic s3cret", "s3cret", "Bearer", "Bearer    "] {
+            assert_eq!(
+                bearer_token(&headers_with_authorization(value)),
+                None,
+                "value: {:?}",
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn missing_authorization_header_yields_no_token() {
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_secrets() {
+        assert!(constant_time_eq(b"s3cret", b"s3cret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"s3cret", b"s3crat"));
+        // A correct prefix must not pass.
+        assert!(!constant_time_eq(b"s3cret", b"s3cre"));
+        assert!(!constant_time_eq(b"s3cre", b"s3cret"));
+    }
+
+    // --- document-root containment (#37) ---
     #[test]
     fn normalizes_ordinary_paths() {
         assert_eq!(

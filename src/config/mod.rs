@@ -2,9 +2,27 @@
 //!
 //! Handles TOML-based configuration for the server.
 
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
+
+/// Environment override for the control-API token.
+///
+/// Read once: the process environment does not change while the server runs,
+/// and `resolved_api_token` is consulted on every `/api/v1/*` request.
+static API_TOKEN_ENV: Lazy<Option<String>> =
+    Lazy::new(|| non_empty(std::env::var(API_TOKEN_ENV_VAR).ok()));
+
+/// Environment variable holding an additional control-API token
+pub const API_TOKEN_ENV_VAR: &str = "VELOSERVE_API_TOKEN";
+
+/// Trim a configured value and treat blank as unset
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -31,6 +49,10 @@ pub struct Config {
     #[serde(default)]
     pub cache: CacheConfig,
 
+    /// Control API settings
+    #[serde(default)]
+    pub api: ApiConfig,
+
     /// SSL/TLS settings
     #[serde(default)]
     pub ssl: Option<SslConfig>,
@@ -46,6 +68,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             php: PhpConfig::default(),
             cache: CacheConfig::default(),
+            api: ApiConfig::default(),
             ssl: None,
             virtualhost: vec![],
         }
@@ -148,6 +171,55 @@ impl Default for ServerConfig {
             request_timeout: default_request_timeout(),
             max_body_size: default_max_body_size(),
         }
+    }
+}
+
+/// Control API (`/api/v1/*`) configuration
+///
+/// The control API purges caches, queues crawls, registers sites and reports the
+/// server configuration, and it answers on the same listener as customer sites.
+/// It is therefore credentialed: callers present `Authorization: Bearer <token>`
+/// and the token must appear in `tokens` (or `VELOSERVE_API_TOKEN`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiConfig {
+    /// Bearer tokens accepted by the control API
+    ///
+    /// The WHM plugin owns this list: creating or revoking a token in
+    /// *WHM → VeloServe → Settings* rewrites this block and reloads the server.
+    /// Standalone operators can set it by hand or use `VELOSERVE_API_TOKEN`.
+    #[serde(default)]
+    pub tokens: Vec<String>,
+}
+
+impl ApiConfig {
+    /// Every token that authenticates a control-API request
+    ///
+    /// `VELOSERVE_API_TOKEN` is additive rather than an override: a cPanel box
+    /// carries WHM-issued tokens in the config file, and the environment is how a
+    /// standalone deployment supplies one without writing the secret to disk.
+    /// Blank entries are dropped so an empty string can never be a credential.
+    pub fn accepted_tokens(&self) -> impl Iterator<Item = &str> {
+        API_TOKEN_ENV.as_deref().into_iter().chain(
+            self.tokens
+                .iter()
+                .map(|token| token.trim())
+                .filter(|token| !token.is_empty()),
+        )
+    }
+
+    /// Whether any credential exists, i.e. whether the control API is usable
+    pub fn is_enabled(&self) -> bool {
+        self.accepted_tokens().next().is_some()
+    }
+
+    /// Tokens from the config file alone, ignoring the environment
+    #[cfg(test)]
+    fn configured_tokens(&self) -> Vec<&str> {
+        self.tokens
+            .iter()
+            .map(|token| token.trim())
+            .filter(|token| !token.is_empty())
+            .collect()
     }
 }
 
@@ -531,6 +603,69 @@ mod tests {
         assert!(config.cache.l1_enabled);
         assert!(config.cache.l2_enabled);
         assert!(config.php.enable);
+    }
+
+    #[test]
+    fn test_api_tokens_default_to_empty() {
+        // The control API is off until an operator opts in.
+        assert!(ApiConfig::default().configured_tokens().is_empty());
+    }
+
+    #[test]
+    fn test_configured_tokens_are_trimmed() {
+        let config = ApiConfig {
+            tokens: vec!["  padded-token  ".to_string()],
+        };
+        assert_eq!(config.configured_tokens(), vec!["padded-token"]);
+    }
+
+    #[test]
+    fn test_blank_tokens_are_dropped() {
+        // A blank entry must not become a credential a caller can present.
+        let config = ApiConfig {
+            tokens: vec![
+                "".to_string(),
+                "   ".to_string(),
+                "\t\n".to_string(),
+                "real-token".to_string(),
+            ],
+        };
+        assert_eq!(config.configured_tokens(), vec!["real-token"]);
+    }
+
+    #[test]
+    fn test_api_tokens_parse_from_the_block_the_whm_plugin_writes() {
+        // Shape produced by cpanel/whm/veloserve.cgi `sync_tokens_to_config`.
+        let toml = r#"
+            [server]
+            listen = "127.0.0.1:9000"
+
+            [api]
+            tokens = [
+              "aaaabbbbccccddddeeeeffff00001111",
+              "1111000fffeeeeddddccccbbbbaaaa22",
+            ]
+        "#;
+        let config: Config = toml::from_str(toml).expect("parse config");
+        assert_eq!(
+            config.api.configured_tokens(),
+            vec![
+                "aaaabbbbccccddddeeeeffff00001111",
+                "1111000fffeeeeddddccccbbbbaaaa22"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_config_without_api_block_still_parses() {
+        // Existing installs have no [api] section; they must load and simply
+        // leave the control API disabled.
+        let toml = r#"
+            [server]
+            listen = "127.0.0.1:9000"
+        "#;
+        let config: Config = toml::from_str(toml).expect("parse config");
+        assert!(config.api.configured_tokens().is_empty());
     }
 
     #[test]
