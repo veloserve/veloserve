@@ -311,6 +311,7 @@ warm_batch_size = 64
 # [ssl]
 # cert = "/etc/veloserve/ssl/cert.pem"
 # key = "/etc/veloserve/ssl/key.pem"
+# # Only "TLSv1.2" and "TLSv1.3" are supported; anything else fails at startup.
 # protocols = ["TLSv1.2", "TLSv1.3"]
 
 # [[virtualhost]]

@@ -59,21 +59,23 @@ server_header = "VeloServe"
 # -----------------------------------------------------------------------------
 # TLS/HTTPS Settings
 # -----------------------------------------------------------------------------
-[tls]
-# Enable TLS
-enable = false
-
-# Certificate file path
-# cert_file = "/etc/veloserve/ssl/cert.pem"
-
-# Private key file path
-# key_file = "/etc/veloserve/ssl/key.pem"
-
-# Minimum TLS version: "1.2" or "1.3"
-min_version = "1.2"
-
-# ALPN protocols
-alpn = ["h2", "http/1.1"]
+# HTTPS is enabled by setting [server] listen_ssl together with a usable
+# certificate — either the [ssl] section below, or per-virtualhost
+# ssl_certificate / ssl_certificate_key.
+# [ssl]
+# # Certificate file path
+# cert = "/etc/veloserve/ssl/cert.pem"
+#
+# # Private key file path
+# key = "/etc/veloserve/ssl/key.pem"
+#
+# # TLS versions to serve. Accepted values are "TLSv1.2" and "TLSv1.3"; TLS 1.0,
+# # TLS 1.1 and SSLv2/v3 are not supported and are rejected at startup rather
+# # than ignored. Listing only "TLSv1.3" turns TLS 1.2 off.
+# protocols = ["TLSv1.2", "TLSv1.3"]
+#
+# # Staple OCSP responses (parsed, not yet implemented)
+# ocsp_stapling = false
 
 # -----------------------------------------------------------------------------
 # PHP Settings

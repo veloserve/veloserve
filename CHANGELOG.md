@@ -78,6 +78,17 @@ The `vephp` Unix socket was an unauthenticated "execute this file" service reach
 - Each header listed in `vary` multiplies the number of entries a URL can occupy. `Accept-Encoding` is cheap (a handful of values); a high-cardinality header such as `User-Agent` is not, and will dilute the hit rate.
 - `docs/configuration.md` previously documented this setting as `vary_cookies` and `vary_headers`. Neither key has ever existed — the real key is `vary`, and the docs have been corrected.
 
+- `[ssl] protocols` is now applied to the TLS listener. The key has been parsed, defaulted and advertised in the generated config template since the config module was written, but `build_tls_config` called `with_safe_default_protocol_versions()` and never read it. An operator who set `protocols = ["TLSv1.3"]` to satisfy a compliance requirement kept serving TLS 1.2, with nothing in the logs to say so — the worst outcome for a security setting, because it looks applied. The configured versions are now passed to rustls and logged at startup.
+- A value VeloServe cannot serve is now rejected at config load instead of ignored. `protocols = ["TLSv1.1"]` previously parsed cleanly and changed nothing; it now fails startup with an error naming the value. This covers TLS 1.0/1.1 and SSLv2/v3, which rustls does not implement at all, so silently dropping them left the operator believing a legacy version was enabled when no such handshake could ever succeed. An empty list is rejected for the same reason.
+- The default is unchanged (`["TLSv1.2", "TLSv1.3"]`), so a server that did not set the key behaves exactly as before. A server that *did* set it may now be serving a different — and narrower — set of versions than it was yesterday, which is what it asked for.
+- `[ssl] ocsp_stapling` is still parsed and unimplemented; it is documented as such rather than changed here.
+
+### Documentation
+
+- `docs/configuration.md` documented a `[tls]` section (`enable`, `cert_file`, `key_file`, `min_version`, `alpn`) that does not exist in the config schema. Unknown sections are ignored by the TOML parser, so a config copied from the docs produced no TLS and no warning. Replaced with the real `[ssl]` section.
+
+---
+
 ---
 
 ## 1.0.6 - 2026-03-08
