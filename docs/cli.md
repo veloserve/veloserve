@@ -188,10 +188,17 @@ veloserve cache purge --tag "post-123"
 
 Warm up cache via the internal `/api/v1/cache/warm` queue.
 
+The queue is part of the control API, so the call needs the server's API token —
+pass `--api-token` or export `VELOSERVE_API_TOKEN`.
+
 ```bash
+export VELOSERVE_API_TOKEN="a-generated-secret"
 veloserve cache warm --url https://example.com/
 veloserve cache warm --urls warm-targets.txt --api http://127.0.0.1:8080
 veloserve cache warm --deterministic --api http://127.0.0.1:8080
+
+# Or pass the token explicitly
+veloserve cache warm --url https://example.com/ --api-token "a-generated-secret"
 ```
 
 ### php
