@@ -33,6 +33,20 @@
   filling in its existing **API Token** setting is all that is needed on that
   side. `veloserve cache warm` gained `--api-token` and falls back to
   `VELOSERVE_API_TOKEN`.
+- Fixed `HTTPS` and `REMOTE_ADDR` in the PHP environment: every request used to
+  get `HTTPS=off` and `REMOTE_ADDR=127.0.0.1` regardless of the actual
+  connection. `HTTPS` is now `on` for requests accepted on the HTTPS listener,
+  and `REMOTE_ADDR` / `REMOTE_PORT` carry the real peer address and port
+  (IPv4-mapped IPv6 peers are reported as plain IPv4). This unbreaks WordPress
+  `is_ssl()` behind VeloServe TLS and gives security plugins the real client IP.
+- `SERVER_PORT` now falls back to `443` instead of `80` on HTTPS when the `Host`
+  header carries no explicit port.
+- Page cache keys are now scoped by scheme, so an entry rendered for a plain
+  HTTP request is no longer served to a TLS client (PHP output depends on
+  `HTTPS` now that it is accurate). Existing cache entries miss once after
+  upgrade; prefix-based invalidation still reaches both schemes.
+- Documented that `X-Forwarded-For` / `X-Forwarded-Proto` are deliberately not
+  honoured, since VeloServe has no trusted-proxy configuration.
 
 ### vephp worker (security)
 
