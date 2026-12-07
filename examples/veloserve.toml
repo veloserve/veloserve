@@ -104,7 +104,8 @@ disk_path = "/var/cache/veloserve"
 # # SSL private key
 # key = "/etc/veloserve/ssl/key.pem"
 #
-# # Enabled TLS protocols
+# # TLS versions to serve. Only "TLSv1.2" and "TLSv1.3" are supported; anything
+# # else is rejected at startup. Drop "TLSv1.2" to serve TLS 1.3 only.
 # protocols = ["TLSv1.2", "TLSv1.3"]
 #
 # # Enable OCSP stapling
