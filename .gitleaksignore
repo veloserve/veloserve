@@ -1,0 +1,6 @@
+# Triaged 2026-12-07 (Launch 1.0, phase 0): not a secret.
+# docs-site/docs/velopanel/ui-guide.md:201 is a documentation curl example whose
+# Authorization header is the placeholder "Bearer YOUR_TOKEN".
+# Exact fingerprints only: any new finding still fails the scan.
+4041b40033b4187469dd4aedf7025c8d9e6d1e00:docs-site/docs/velopanel/ui-guide.md:curl-auth-header:201
+7adb75fdc9bdada8276d815bd2b1f965c1c408e8:docs-site/docs/velopanel/ui-guide.md:curl-auth-header:201
