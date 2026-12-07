@@ -1102,6 +1102,73 @@ pub fn build_page_cache_key_scoped(
     ))
 }
 
+/// Normalize a single request header value for use in the vary dimension of a cache key.
+///
+/// Lowercases and trims the value, then sorts its comma-separated tokens, so that
+/// `gzip, deflate` and `deflate,gzip` map to one cache entry instead of two.
+/// Token parameters such as `;q=0` are kept, because they change what the
+/// application returns and must therefore stay separate variants.
+pub fn normalize_vary_value(raw: &str) -> String {
+    let mut tokens: Vec<String> = raw
+        .split(',')
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens.join(",")
+}
+
+/// Append the vary dimension to a scoped page cache key.
+///
+/// `values` pairs each header name from the vhost's `[virtualhost.cache] vary`
+/// list with the value that header had on the request, or `None` when it was
+/// absent. Absent and present-but-empty are kept distinct so a client that sends
+/// no `Accept-Encoding` never receives a response negotiated for one that did.
+///
+/// Returns `scoped_key` unchanged when no vary headers are configured, so vhosts
+/// without the setting keep the keys they already have on disk. It is taken by
+/// value so that case costs a move rather than a copy on every cacheable request.
+pub fn build_page_cache_key_with_vary(
+    scoped_key: String,
+    values: &[(String, Option<String>)],
+) -> String {
+    if values.is_empty() {
+        return scoped_key;
+    }
+
+    let mut parts: Vec<String> = values
+        .iter()
+        .map(|(name, value)| match value {
+            Some(value) => format!(
+                "{}={}",
+                name.to_ascii_lowercase(),
+                normalize_vary_value(value)
+            ),
+            None => format!("{}!", name.to_ascii_lowercase()),
+        })
+        .collect();
+    parts.sort();
+    parts.dedup();
+
+    // Hashed rather than inlined: header values are unbounded, and the L2 disk
+    // layer hex-expands the key into a filename. Truncating instead would merge
+    // distinct variants into one entry.
+    //
+    // SHA-256 rather than `DefaultHasher`: these keys outlive the process on
+    // disk and in Redis, and std makes no promise that `DefaultHasher` output
+    // stays the same across Rust releases. A collision-resistant hash also
+    // keeps a client from crafting a header value whose key lands on another
+    // variant's entry.
+    let digest = ring::digest::digest(&ring::digest::SHA256, parts.join("\u{1f}").as_bytes());
+    let hex: String = digest.as_ref()[..16]
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect();
+
+    format!("{}:vary:{}", scoped_key, hex)
+}
+
 fn normalize_cache_key_part(raw: &str) -> String {
     let normalized = normalize_cache_key(raw);
     if normalized.is_empty() {
@@ -1229,6 +1296,104 @@ mod tests {
         let prefix = build_page_cache_key("example.com", "/a.html");
         assert!(plain.starts_with(&prefix));
         assert!(tls.starts_with(&prefix));
+    }
+
+    #[test]
+    fn test_normalize_vary_value_sorts_and_folds_case() {
+        assert_eq!(normalize_vary_value("gzip, deflate"), "deflate,gzip");
+        assert_eq!(normalize_vary_value(" DEFLATE ,gzip "), "deflate,gzip");
+        assert_eq!(normalize_vary_value("gzip,,gzip"), "gzip");
+        assert_eq!(normalize_vary_value(""), "");
+    }
+
+    #[test]
+    fn test_normalize_vary_value_keeps_parameters() {
+        // `gzip;q=0` means "do not send gzip"; it is a different variant from `gzip`.
+        assert_ne!(
+            normalize_vary_value("br, gzip;q=0"),
+            normalize_vary_value("br, gzip")
+        );
+    }
+
+    #[test]
+    fn test_build_page_cache_key_with_vary_is_identity_when_unconfigured() {
+        let scoped = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        assert_eq!(build_page_cache_key_with_vary(scoped.clone(), &[]), scoped);
+    }
+
+    #[test]
+    fn test_build_page_cache_key_with_vary_separates_values() {
+        let scoped = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        let gzip = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), Some("gzip".to_string()))],
+        );
+        let br = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), Some("br".to_string()))],
+        );
+        let absent = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), None)],
+        );
+        let empty = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), Some(String::new()))],
+        );
+
+        assert_ne!(gzip, br);
+        assert_ne!(gzip, absent);
+        assert_ne!(
+            absent, empty,
+            "absent and empty must stay distinct variants"
+        );
+        for key in [&gzip, &br, &absent, &empty] {
+            assert!(
+                key.starts_with(&format!("{}:", scoped)),
+                "vary keys must extend the scoped key so prefix purge still matches: {}",
+                key
+            );
+        }
+    }
+
+    /// The vary suffix is persisted in L2 and Redis keys, so it must not
+    /// change between builds or toolchains.
+    #[test]
+    fn test_build_page_cache_key_with_vary_is_stable_across_builds() {
+        assert_eq!(
+            build_page_cache_key_with_vary(
+                "page:example.com:/a.html".to_string(),
+                &[("Accept-Encoding".to_string(), Some("gzip".to_string()))],
+            ),
+            // First 16 bytes of SHA-256("accept-encoding=gzip").
+            "page:example.com:/a.html:vary:70e5a92db46cd35748cd502e3d00e05f"
+        );
+    }
+
+    #[test]
+    fn test_build_page_cache_key_with_vary_is_order_independent() {
+        let scoped = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        let one = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[
+                (
+                    "Accept-Encoding".to_string(),
+                    Some("gzip, deflate".to_string()),
+                ),
+                ("Accept-Language".to_string(), Some("en".to_string())),
+            ],
+        );
+        let two = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[
+                ("accept-language".to_string(), Some("EN".to_string())),
+                (
+                    "accept-encoding".to_string(),
+                    Some("deflate,gzip".to_string()),
+                ),
+            ],
+        );
+        assert_eq!(one, two);
     }
 
     #[test]
