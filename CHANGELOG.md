@@ -97,6 +97,14 @@ The `vephp` Unix socket was an unauthenticated "execute this file" service reach
 
 ---
 
+- `[server] request_timeout` is now enforced. The key has been parsed, defaulted to 60, printed by `veloserve config show` and documented since the config module was written, but nothing ever read it, so a request had no upper bound on how long it could run. The clearest way to reach that: `RequestHandler::handle` collects the whole request body before routing, so a client that sends a `Content-Length` and then stops sending pins a connection and its task indefinitely — no PHP and no large file needed, just an unfinished upload. Request handling is now bounded, and a request that exceeds the limit is answered with 504 Gateway Timeout.
+
+### Notes for operators
+
+- The default is unchanged (`request_timeout = 60`), so a server already serving requests inside its documented limit behaves as before — it is now held to it. Set `request_timeout = 0` to restore the previous unbounded behaviour.
+- The bound covers the request body read, cache lookups, filesystem work and PHP execution. It sits above `[php] max_execution_time`, which continues to bound PHP on its own; whichever is smaller is what a slow PHP request hits first.
+- Work already handed to a blocking task or a PHP child process is not cancelled by the timeout — the client gets its 504 and stops waiting, but a PHP request keeps running until `max_execution_time` retires it.
+
 ---
 
 ## 1.0.6 - 2026-03-08

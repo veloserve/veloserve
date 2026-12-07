@@ -46,6 +46,9 @@ jobs:
       - name: Integration test (connection limits)
         run: cargo test --test connection_limits
 
+      - name: Integration test (request timeout)
+        run: cargo test --test request_timeout
+
   security:
     name: Dependency Audit
     runs-on: ubuntu-latest
