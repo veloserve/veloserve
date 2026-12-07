@@ -33,6 +33,8 @@ h2 = "0.4"
 # TLS support
 tokio-rustls = "0.26"
 rustls = { version = "0.23", features = ["ring"], default-features = false }
+# SHA-256 for persisted cache-key suffixes; already in the tree via rustls.
+ring = "0.17"
 rustls-pemfile = "2.0"
 
 # Configuration
