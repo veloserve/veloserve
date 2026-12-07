@@ -275,7 +275,10 @@ impl RequestHandler {
         if file_path.is_dir() {
             for index in &index_files {
                 let index_path = file_path.join(index);
-                if index_path.is_file() {
+                // The directory passed the containment check, but the index
+                // file inside it can still be a symlink pointing out of the
+                // document root.
+                if index_path.is_file() && is_within_doc_root(&doc_root, &index_path) {
                     let index_uri = format!("{}/{}", path.trim_end_matches('/'), index);
 
                     if self.is_php_file(&index_path) {
@@ -323,7 +326,7 @@ impl RequestHandler {
         if self.php_pool.is_available() {
             // Try /index.php with the original URI as PATH_INFO
             let front_controller = doc_root.join("index.php");
-            if front_controller.is_file() {
+            if front_controller.is_file() && is_within_doc_root(&doc_root, &front_controller) {
                 debug!(
                     "Using front controller pattern: index.php with PATH_INFO={}",
                     path
