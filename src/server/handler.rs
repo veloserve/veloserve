@@ -16,7 +16,7 @@ use crate::server::static_files::StaticFileHandler;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE, WWW_AUTHENTICATE,
 };
@@ -118,6 +118,14 @@ struct InvalidationGuard {
 enum InvalidationGuardResult {
     Accepted { deduped: bool },
     RateLimited,
+}
+
+/// Why a request body was not read in full.
+enum BodyLimitError {
+    /// The body is larger than `[server] max_body_size`.
+    TooLarge,
+    /// The body could not be read off the connection.
+    Read(anyhow::Error),
 }
 
 impl InvalidationGuard {
@@ -266,9 +274,18 @@ impl RequestHandler {
         let (parts, incoming_body) = req.into_parts();
 
         let body = if method == Method::POST || method == Method::PUT {
-            match incoming_body.collect().await {
-                Ok(collected) => collected.to_bytes().to_vec(),
-                Err(e) => {
+            match self.read_body_limited(&parts.headers, incoming_body).await {
+                Ok(collected) => collected.to_vec(),
+                Err(BodyLimitError::TooLarge) => {
+                    warn!(
+                        "Rejected {} {}: request body exceeds max_body_size ({} bytes)",
+                        method,
+                        path,
+                        self.config.server.max_body_size_bytes()
+                    );
+                    return self.payload_too_large();
+                }
+                Err(BodyLimitError::Read(e)) => {
                     warn!("Failed to read request body: {}", e);
                     Vec::new()
                 }
@@ -389,6 +406,39 @@ impl RequestHandler {
         let response = self.not_found()?;
         self.finalize_response(response, cache_context.as_ref(), &method)
             .await
+    }
+
+    /// Read a request body, enforcing `[server] max_body_size`.
+    ///
+    /// A `Content-Length` over the cap is refused before any of the body is
+    /// read; everything else is streamed through a limit, so a chunked upload
+    /// that declares no length (or under-declares it) is bounded too.
+    async fn read_body_limited(
+        &self,
+        headers: &HeaderMap,
+        body: hyper::body::Incoming,
+    ) -> std::result::Result<Bytes, BodyLimitError> {
+        let limit = self.config.server.max_body_size_bytes();
+
+        if let Some(declared) = declared_content_length(headers) {
+            if declared > limit {
+                return Err(BodyLimitError::TooLarge);
+            }
+        }
+
+        // A 32-bit host cannot buffer more than usize::MAX anyway.
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+
+        match Limited::new(body, limit).collect().await {
+            Ok(collected) => Ok(collected.to_bytes()),
+            Err(err) if err.downcast_ref::<LengthLimitError>().is_some() => {
+                Err(BodyLimitError::TooLarge)
+            }
+            Err(err) => Err(BodyLimitError::Read(anyhow!(
+                "failed to read request body: {}",
+                err
+            ))),
+        }
     }
 
     /// Check if a file is a PHP file
@@ -850,7 +900,17 @@ impl RequestHandler {
             );
         }
 
-        let body = req.into_body().collect().await?.to_bytes();
+        let body = match self.read_body_limited(&headers, req.into_body()).await {
+            Ok(body) => body,
+            Err(BodyLimitError::TooLarge) => {
+                return self.json_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds server.max_body_size",
+                    Some(request_id),
+                )
+            }
+            Err(BodyLimitError::Read(err)) => return Err(err),
+        };
         let mut invalidation: InvalidationRequest = match serde_json::from_slice(&body) {
             Ok(payload) => payload,
             Err(err) => {
@@ -979,9 +1039,9 @@ impl RequestHandler {
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
-        let method = req.method().clone();
-        let payload = if method == Method::GET {
-            let query = req.uri().query().unwrap_or("");
+        let (parts, incoming_body) = req.into_parts();
+        let payload = if parts.method == Method::GET {
+            let query = parts.uri.query().unwrap_or("");
             let urls: Vec<String> = query
                 .split('&')
                 .filter_map(|part| part.strip_prefix("url="))
@@ -1000,7 +1060,17 @@ impl RequestHandler {
                 strategy,
             }
         } else {
-            let body = req.into_body().collect().await?.to_bytes();
+            let body = match self.read_body_limited(&parts.headers, incoming_body).await {
+                Ok(body) => body,
+                Err(BodyLimitError::TooLarge) => {
+                    return self.json_error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body exceeds server.max_body_size",
+                        None,
+                    )
+                }
+                Err(BodyLimitError::Read(err)) => return Err(err),
+            };
             serde_json::from_slice::<WarmRequestPayload>(&body).map_err(|err| {
                 anyhow!(
                     "invalid warm request payload: {}. expected JSON with urls/domain/trigger/strategy",
@@ -1022,7 +1092,18 @@ impl RequestHandler {
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
-        let body = req.into_body().collect().await?.to_bytes();
+        let (parts, incoming_body) = req.into_parts();
+        let body = match self.read_body_limited(&parts.headers, incoming_body).await {
+            Ok(body) => body,
+            Err(BodyLimitError::TooLarge) => {
+                return self.json_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds server.max_body_size",
+                    None,
+                )
+            }
+            Err(BodyLimitError::Read(err)) => return Err(err),
+        };
         let payload: serde_json::Value =
             serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
         let node_id = payload
@@ -1662,6 +1743,27 @@ impl RequestHandler {
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
 
+    fn payload_too_large(&self) -> Result<Response<Full<Bytes>>> {
+        let body = r#"<!DOCTYPE html>
+<html>
+<head><title>413 Payload Too Large</title></head>
+<body>
+<h1>413 Payload Too Large</h1>
+<p>The request body exceeds the maximum size accepted by this server.</p>
+<hr>
+<p><em>VeloServe</em></p>
+</body>
+</html>"#;
+
+        Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Server", crate::SERVER_NAME)
+            .header("Connection", "close")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| anyhow!("Failed to build response: {}", e))
+    }
+
     fn method_not_allowed(&self) -> Result<Response<Full<Bytes>>> {
         Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -1946,6 +2048,16 @@ fn normalize_tag(raw: &str) -> Result<String> {
         }
     }
     Ok(normalized)
+}
+
+fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn now_epoch_secs() -> u64 {
