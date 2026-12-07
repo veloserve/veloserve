@@ -54,6 +54,9 @@
 - Cache entries gained a header field, so the on-disk and Redis entry formats
   changed. Entries written by an earlier build are rejected as a miss and
   repopulated on the next request; no operator action is needed.
+- `[server] max_body_size` is now enforced. It was validated, documented and written into the generated `veloserve.toml`, but never read: every POST/PUT body on the site path and on `/api/v1/cache/invalidate`, `/api/v1/cache/warm` and `/api/v1/wordpress/register` was buffered whole with no cap. A request over the limit is now answered with **413 Payload Too Large**. A `Content-Length` over the cap is refused before the body is read, and bodies that declare no length (chunked) are cut off at the cap as they stream.
+- Startup now rejects a `max_body_size` that is zero or unparsable (for example `"100 megabytes"`) instead of accepting it, since an unreadable limit would silently become a different one. `100M`, `100MB`, `512K`, `2G` and a plain byte count are all accepted.
+- `max_connections`, `keepalive_timeout` and `request_timeout` are still accepted but not enforced; the docs now say so.
 
 ### vephp worker (security)
 
