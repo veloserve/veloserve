@@ -17,7 +17,9 @@ use std::path::PathBuf;
 use std::process::exit;
 
 mod pool;
-mod protocol;
+// Shared with the VeloServe client in `veloserve::php`, so the two sides
+// cannot drift apart on the wire format.
+use veloserve::vephp_protocol as protocol;
 mod sandbox;
 mod server;
 mod worker;
