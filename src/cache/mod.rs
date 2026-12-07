@@ -12,11 +12,14 @@ use parking_lot::Mutex;
 use redis::{Client, Commands, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -161,7 +164,10 @@ struct RedisPersistedEntry {
     headers: Vec<(String, String)>,
 }
 
-trait PersistentCacheLayer: Send + Sync {
+/// L2 layers are synchronous by design (`std::fs` on disk, the blocking redis
+/// client over the network), so every call must be handed to the blocking pool
+/// via [`run_l2`]. `'static` is what lets the layer be moved into that task.
+trait PersistentCacheLayer: Send + Sync + 'static {
     fn get(&self, key: &str) -> Option<CacheEntry>;
     fn set(&self, key: &str, entry: &CacheEntry) -> std::io::Result<()>;
     fn remove(&self, key: &str) -> std::io::Result<()>;
@@ -186,9 +192,16 @@ struct PersistedEntry {
     headers: Vec<(String, String)>,
 }
 
+/// Number of independent locks guarding the disk cache directory.
+///
+/// A single process-wide mutex serialized every L2 operation regardless of core
+/// count. Sharding by key keeps same-key reads and writes mutually exclusive
+/// while letting unrelated keys proceed in parallel.
+const DISK_CACHE_LOCK_SHARDS: usize = 32;
+
 struct DiskCacheLayer {
     root: PathBuf,
-    io_lock: Mutex<()>,
+    io_locks: Vec<Mutex<()>>,
 }
 
 impl DiskCacheLayer {
@@ -197,8 +210,28 @@ impl DiskCacheLayer {
         fs::create_dir_all(&root)?;
         Ok(Self {
             root,
-            io_lock: Mutex::new(()),
+            io_locks: (0..DISK_CACHE_LOCK_SHARDS)
+                .map(|_| Mutex::new(()))
+                .collect(),
         })
+    }
+
+    fn shard_index(&self, key: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        (hasher.finish() % self.io_locks.len() as u64) as usize
+    }
+
+    /// Lock guarding a single key. Per-key operations take exactly one shard and
+    /// never nest, so there is no lock order to violate.
+    fn lock_key(&self, key: &str) -> parking_lot::MutexGuard<'_, ()> {
+        self.io_locks[self.shard_index(key)].lock()
+    }
+
+    /// Lock the whole directory for a scan-and-delete pass. Always acquired in
+    /// shard order, which is the only place more than one shard is held.
+    fn lock_all(&self) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        self.io_locks.iter().map(|lock| lock.lock()).collect()
     }
 
     fn key_path(&self, key: &str) -> PathBuf {
@@ -232,14 +265,14 @@ impl DiskCacheLayer {
 
 impl PersistentCacheLayer for DiskCacheLayer {
     fn get(&self, key: &str) -> Option<CacheEntry> {
-        let _guard = self.io_lock.lock();
+        let _guard = self.lock_key(key);
         let path = self.key_path(key);
         let persisted = self.read_entry(&path)?;
         Some(CacheEntry::from_persisted(persisted))
     }
 
     fn set(&self, key: &str, entry: &CacheEntry) -> std::io::Result<()> {
-        let _guard = self.io_lock.lock();
+        let _guard = self.lock_key(key);
         let path = self.key_path(key);
         let mut persisted = entry.to_persisted();
         persisted.key = key.to_string();
@@ -247,7 +280,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn remove(&self, key: &str) -> std::io::Result<()> {
-        let _guard = self.io_lock.lock();
+        let _guard = self.lock_key(key);
         let path = self.key_path(key);
         if path.exists() {
             fs::remove_file(path)?;
@@ -256,7 +289,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn purge_by_tag(&self, tag: &str) -> std::io::Result<usize> {
-        let _guard = self.io_lock.lock();
+        let _guards = self.lock_all();
         let mut removed = 0;
         for path in self.entry_paths()? {
             if let Some(entry) = self.read_entry(&path) {
@@ -270,7 +303,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn purge_by_prefix(&self, prefix: &str) -> std::io::Result<usize> {
-        let _guard = self.io_lock.lock();
+        let _guards = self.lock_all();
         let mut removed = 0;
         for path in self.entry_paths()? {
             if let Some(entry) = self.read_entry(&path) {
@@ -284,7 +317,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn purge_all(&self) -> std::io::Result<usize> {
-        let _guard = self.io_lock.lock();
+        let _guards = self.lock_all();
         let mut removed = 0;
         for path in self.entry_paths()? {
             fs::remove_file(path)?;
@@ -522,6 +555,35 @@ impl PersistentCacheLayer for RedisCacheLayer {
     }
 }
 
+/// Outcome of a single L2 lookup, resolved entirely on the blocking pool so an
+/// expired or stale entry is evicted without a second round trip.
+enum L2Lookup {
+    Hit(CacheEntry),
+    Expired,
+    Stale,
+    Miss,
+}
+
+/// Run one L2 cache operation on tokio's blocking pool.
+///
+/// Both layers do synchronous I/O, so calling them straight from a request
+/// future parks a runtime worker for the whole operation. Returns `None` when
+/// the blocking task itself could not be completed.
+async fn run_l2<T, F>(layer: &Arc<dyn PersistentCacheLayer>, op: F) -> Option<T>
+where
+    F: FnOnce(&dyn PersistentCacheLayer) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let layer = Arc::clone(layer);
+    match tokio::task::spawn_blocking(move || op(layer.as_ref())).await {
+        Ok(value) => Some(value),
+        Err(err) => {
+            warn!("L2 cache operation did not complete: {}", err);
+            None
+        }
+    }
+}
+
 /// Cache manager
 pub struct CacheManager {
     l1_cache: DashMap<String, CacheEntry>,
@@ -530,47 +592,59 @@ pub struct CacheManager {
     config: CacheConfig,
     stats: CacheStats,
     max_memory: u64,
-    l2_cache: Option<Box<dyn PersistentCacheLayer>>,
+    l2_cache: Option<Arc<dyn PersistentCacheLayer>>,
 }
 
 impl CacheManager {
     /// Create a new cache manager
     pub fn new(config: &CacheConfig) -> Self {
-        let max_memory = parse_size(&config.memory_limit);
-        let max_entries = NonZeroUsize::new(10_000).expect("non-zero LRU size");
+        let l2_cache = Self::build_l2_layer(config);
+        Self::with_l2_layer(config, l2_cache)
+    }
 
-        let l2_cache = if config.l2_enabled {
-            match config.storage {
-                CacheStorage::Redis => {
-                    if let Some(redis_url) = config.redis_url.as_deref() {
-                        match RedisCacheLayer::new(redis_url) {
-                            Ok(layer) => Some(Box::new(layer) as Box<dyn PersistentCacheLayer>),
-                            Err(err) => {
-                                warn!("Failed to initialize Redis cache layer: {}", err);
-                                None
-                            }
-                        }
-                    } else {
-                        warn!("Redis cache storage selected but cache.redis_url is not set; disabling L2");
+    fn build_l2_layer(config: &CacheConfig) -> Option<Arc<dyn PersistentCacheLayer>> {
+        if !config.l2_enabled {
+            return None;
+        }
+
+        match config.storage {
+            CacheStorage::Redis => {
+                let Some(redis_url) = config.redis_url.as_deref() else {
+                    warn!(
+                        "Redis cache storage selected but cache.redis_url is not set; disabling L2"
+                    );
+                    return None;
+                };
+
+                match RedisCacheLayer::new(redis_url) {
+                    Ok(layer) => Some(Arc::new(layer) as Arc<dyn PersistentCacheLayer>),
+                    Err(err) => {
+                        warn!("Failed to initialize Redis cache layer: {}", err);
                         None
                     }
                 }
-                CacheStorage::Memory | CacheStorage::Disk => {
-                    match DiskCacheLayer::new(&config.disk_path) {
-                        Ok(layer) => Some(Box::new(layer) as Box<dyn PersistentCacheLayer>),
-                        Err(err) => {
-                            warn!(
-                                "Failed to initialize L2 disk cache at {}: {}",
-                                config.disk_path, err
-                            );
-                            None
-                        }
+            }
+            CacheStorage::Memory | CacheStorage::Disk => {
+                match DiskCacheLayer::new(&config.disk_path) {
+                    Ok(layer) => Some(Arc::new(layer) as Arc<dyn PersistentCacheLayer>),
+                    Err(err) => {
+                        warn!(
+                            "Failed to initialize L2 disk cache at {}: {}",
+                            config.disk_path, err
+                        );
+                        None
                     }
                 }
             }
-        } else {
-            None
-        };
+        }
+    }
+
+    fn with_l2_layer(
+        config: &CacheConfig,
+        l2_cache: Option<Arc<dyn PersistentCacheLayer>>,
+    ) -> Self {
+        let max_memory = parse_size(&config.memory_limit);
+        let max_entries = NonZeroUsize::new(10_000).expect("non-zero LRU size");
 
         info!(
             "Initializing cache: l1_enabled={}, l2_enabled={}, storage={:?}, max_memory={}",
@@ -636,36 +710,59 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            if let Some(entry) = l2.get(&key) {
-                self.record_l2_op(started, true);
-                if entry.is_expired() {
-                    let _ = l2.remove(&key);
+            let lookup_key = key.clone();
+            // Lookup and the eviction it may imply run as one blocking task, so
+            // an expired entry costs one hop off the runtime rather than two.
+            let lookup = run_l2(l2, move |layer| match layer.get(&lookup_key) {
+                Some(entry) if entry.is_expired() => {
+                    let _ = layer.remove(&lookup_key);
+                    L2Lookup::Expired
+                }
+                Some(entry) if entry.is_stale() => {
+                    let _ = layer.remove(&lookup_key);
+                    L2Lookup::Stale
+                }
+                Some(entry) => L2Lookup::Hit(entry),
+                None => L2Lookup::Miss,
+            })
+            .await;
+
+            match lookup {
+                Some(L2Lookup::Hit(entry)) => {
+                    self.record_l2_op(started, true);
+                    self.stats.l2.hits.fetch_add(1, Ordering::Relaxed);
+                    debug!("L2 cache hit: {}", key);
+
+                    if self.config.l1_enabled {
+                        self.write_l1(&key, entry.clone()).await;
+                    }
+
+                    return Some(CachedResponse {
+                        data: entry.data,
+                        content_type: entry.content_type,
+                        headers: entry.headers,
+                    });
+                }
+                Some(L2Lookup::Expired) => {
+                    self.record_l2_op(started, true);
                     self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-
-                if entry.is_stale() {
-                    let _ = l2.remove(&key);
+                Some(L2Lookup::Stale) => {
+                    self.record_l2_op(started, true);
                     self.stats.l2.stale.fetch_add(1, Ordering::Relaxed);
                     self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-
-                self.stats.l2.hits.fetch_add(1, Ordering::Relaxed);
-                debug!("L2 cache hit: {}", key);
-
-                if self.config.l1_enabled {
-                    self.write_l1(&key, entry.clone()).await;
+                Some(L2Lookup::Miss) => {
+                    self.record_l2_op(started, true);
+                    self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
                 }
-
-                return Some(CachedResponse {
-                    data: entry.data,
-                    content_type: entry.content_type,
-                    headers: entry.headers,
-                });
+                None => {
+                    self.record_l2_op(started, false);
+                    self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            self.record_l2_op(started, true);
-            self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
         }
 
         None
@@ -731,28 +828,39 @@ impl CacheManager {
             lifetime.stale_after,
         );
 
+        // Captured before `entry` is handed to the blocking pool below, so the
+        // L2 write does not need a second copy of the body just to log its size.
+        let entry_len = entry.data.len();
+        let entry_ttl = entry.ttl;
+        let entry_stale_after = entry.stale_after;
+
         if self.config.l1_enabled {
             self.write_l1(&key, entry.clone()).await;
         }
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            if let Err(err) = l2.set(&key, &entry) {
-                self.record_l2_op(started, false);
-                warn!("Failed to write L2 cache key {}: {}", key, err);
-            } else {
-                self.record_l2_op(started, true);
-                self.stats.l2.writes.fetch_add(1, Ordering::Relaxed);
+            let write_key = key.clone();
+            match run_l2(l2, move |layer| layer.set(&write_key, &entry)).await {
+                Some(Ok(())) => {
+                    self.record_l2_op(started, true);
+                    self.stats.l2.writes.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Err(err)) => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to write L2 cache key {}: {}", key, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to write L2 cache key {}: blocking task failed", key);
+                }
             }
         }
 
         self.index_tags(&key, &tags);
         debug!(
             "Cache set: {} ({} bytes, ttl={:?}, stale_after={:?})",
-            key,
-            entry.data.len(),
-            entry.ttl,
-            entry.stale_after
+            key, entry_len, entry_ttl, entry_stale_after
         );
     }
 
@@ -771,15 +879,31 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            let existed_in_l2 = l2.get(&key).is_some();
-            if let Err(err) = l2.remove(&key) {
-                self.record_l2_op(started, false);
-                warn!("Failed to remove L2 cache key {}: {}", key, err);
-            } else if existed_in_l2 {
-                self.record_l2_op(started, true);
-                affected += 1;
-            } else {
-                self.record_l2_op(started, true);
+            let remove_key = key.clone();
+            let outcome = run_l2(l2, move |layer| {
+                let existed = layer.get(&remove_key).is_some();
+                (existed, layer.remove(&remove_key))
+            })
+            .await;
+
+            match outcome {
+                Some((existed_in_l2, Ok(()))) => {
+                    self.record_l2_op(started, true);
+                    if existed_in_l2 {
+                        affected += 1;
+                    }
+                }
+                Some((_, Err(err))) => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to remove L2 cache key {}: {}", key, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!(
+                        "Failed to remove L2 cache key {}: blocking task failed",
+                        key
+                    );
+                }
             }
         }
 
@@ -806,14 +930,19 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            match l2.purge_by_tag(tag) {
-                Ok(removed) => {
+            let purge_tag = tag.to_string();
+            match run_l2(l2, move |layer| layer.purge_by_tag(&purge_tag)).await {
+                Some(Ok(removed)) => {
                     self.record_l2_op(started, true);
                     affected += removed;
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     self.record_l2_op(started, false);
                     warn!("Failed to purge L2 tag {}: {}", tag, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to purge L2 tag {}: blocking task failed", tag);
                 }
             }
         }
@@ -845,14 +974,22 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            match l2.purge_by_prefix(&prefix) {
-                Ok(removed) => {
+            let purge_prefix = prefix.clone();
+            match run_l2(l2, move |layer| layer.purge_by_prefix(&purge_prefix)).await {
+                Some(Ok(removed)) => {
                     self.record_l2_op(started, true);
                     affected += removed;
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     self.record_l2_op(started, false);
                     warn!("Failed to purge L2 key prefix {}: {}", prefix, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!(
+                        "Failed to purge L2 key prefix {}: blocking task failed",
+                        prefix
+                    );
                 }
             }
         }
@@ -877,8 +1014,8 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            match l2.purge_all() {
-                Ok(removed) => {
+            match run_l2(l2, |layer| layer.purge_all()).await {
+                Some(Ok(removed)) => {
                     self.record_l2_op(started, true);
                     if removed > 0 {
                         self.stats
@@ -887,9 +1024,13 @@ impl CacheManager {
                             .fetch_add(removed as u64, Ordering::Relaxed);
                     }
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     self.record_l2_op(started, false);
                     warn!("Failed to purge all L2 entries: {}", err)
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to purge all L2 entries: blocking task failed")
                 }
             }
         }
@@ -1696,5 +1837,151 @@ mod tests {
         assert!(cache.get("page:example.com:/").await.is_none());
         assert!(cache.get("page:example.com:/shop").await.is_none());
         assert_eq!(cache.get("page:other.com:/").await, Some(b"other".to_vec()));
+    }
+
+    /// L2 layer that records which thread each operation ran on.
+    #[derive(Default)]
+    struct ThreadRecordingLayer {
+        threads: Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl ThreadRecordingLayer {
+        fn record(&self) {
+            self.threads.lock().push(std::thread::current().id());
+        }
+
+        fn recorded(&self) -> Vec<std::thread::ThreadId> {
+            self.threads.lock().clone()
+        }
+    }
+
+    impl PersistentCacheLayer for ThreadRecordingLayer {
+        fn get(&self, _key: &str) -> Option<CacheEntry> {
+            self.record();
+            None
+        }
+
+        fn set(&self, _key: &str, _entry: &CacheEntry) -> std::io::Result<()> {
+            self.record();
+            Ok(())
+        }
+
+        fn remove(&self, _key: &str) -> std::io::Result<()> {
+            self.record();
+            Ok(())
+        }
+
+        fn purge_by_tag(&self, _tag: &str) -> std::io::Result<usize> {
+            self.record();
+            Ok(0)
+        }
+
+        fn purge_by_prefix(&self, _prefix: &str) -> std::io::Result<usize> {
+            self.record();
+            Ok(0)
+        }
+
+        fn purge_all(&self) -> std::io::Result<usize> {
+            self.record();
+            Ok(0)
+        }
+    }
+
+    /// The L2 layers are synchronous, so they must never execute on the thread
+    /// driving the async runtime. A `current_thread` runtime makes that precise:
+    /// there is exactly one runtime thread to compare against.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_l2_operations_never_run_on_the_runtime_thread() {
+        let layer = Arc::new(ThreadRecordingLayer::default());
+        let config = CacheConfig {
+            l1_enabled: false,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
+
+        let cache = CacheManager::with_l2_layer(
+            &config,
+            Some(Arc::clone(&layer) as Arc<dyn PersistentCacheLayer>),
+        );
+
+        cache
+            .set(
+                "page:example.com:/off-thread",
+                b"body".to_vec(),
+                "text/html",
+                vec![],
+            )
+            .await;
+        cache.get("page:example.com:/off-thread").await;
+        cache.remove("page:example.com:/off-thread").await;
+        cache.purge_by_tag("domain:example.com").await;
+        cache.purge_by_prefix("page:example.com:").await;
+        cache.purge_all().await;
+
+        let runtime_thread = std::thread::current().id();
+        let recorded = layer.recorded();
+
+        assert!(
+            recorded.len() >= 6,
+            "expected every L2 operation to reach the layer, saw {}",
+            recorded.len()
+        );
+        assert!(
+            recorded.iter().all(|thread| *thread != runtime_thread),
+            "an L2 operation ran on the runtime thread"
+        );
+    }
+
+    #[test]
+    fn test_disk_cache_locks_are_sharded_by_key() {
+        let dir = tempdir().unwrap();
+        let layer = DiskCacheLayer::new(dir.path()).unwrap();
+
+        assert_eq!(layer.io_locks.len(), DISK_CACHE_LOCK_SHARDS);
+
+        let shards: std::collections::HashSet<usize> = (0..256)
+            .map(|i| layer.shard_index(&format!("page:example.com:/{}", i)))
+            .collect();
+
+        assert!(
+            shards.len() > 1,
+            "all keys landed on one shard, which serializes L2 the way a single lock did"
+        );
+
+        // Same key must always take the same lock, or same-key reads and writes
+        // stop being mutually exclusive.
+        assert_eq!(
+            layer.shard_index("page:example.com:/stable"),
+            layer.shard_index("page:example.com:/stable")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_l2_writes_and_reads_stay_correct() {
+        let dir = tempdir().unwrap();
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: false,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
+
+        let cache = Arc::new(CacheManager::new(&config));
+        let mut handles = Vec::new();
+
+        for i in 0..32 {
+            let cache = Arc::clone(&cache);
+            handles.push(tokio::spawn(async move {
+                let key = format!("page:example.com:/concurrent/{}", i);
+                let body = format!("body-{}", i).into_bytes();
+                cache.set(&key, body.clone(), "text/html", vec![]).await;
+                (key, body)
+            }));
+        }
+
+        for handle in handles {
+            let (key, body) = handle.await.unwrap();
+            assert_eq!(cache.get(&key).await, Some(body));
+        }
     }
 }
