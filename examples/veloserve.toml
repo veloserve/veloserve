@@ -18,7 +18,8 @@ max_connections = 10000
 # TLS handshake, reading a request head, and idle keep-alive time. 0 disables.
 keepalive_timeout = 75
 
-# Request timeout in seconds (accepted, not yet enforced)
+# How long one request may take to produce a response, in seconds: body read,
+# cache lookup, filesystem work and PHP. Exceeding it returns 504. 0 disables.
 request_timeout = 60
 
 # Maximum request body size

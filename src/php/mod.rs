@@ -663,6 +663,12 @@ impl PhpPool {
 
     /// Configure PHP command with standard settings
     fn configure_php_command(&self, cmd: &mut Command) {
+        // A request future is dropped when `[server] request_timeout` or the
+        // `max_execution_time` guard below fires. Without this the php-cgi
+        // child keeps running after its worker permit is released, so slow
+        // requests could stack up PHP processes without bound.
+        cmd.kill_on_drop(true);
+
         // Memory limit
         cmd.arg("-d")
             .arg(format!("memory_limit={}", self.config.memory_limit));
@@ -1162,6 +1168,63 @@ fn build_cgi_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: dropping a request future (request_timeout) must not leave
+    /// its php-cgi child running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_php_child_is_killed_when_the_request_is_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("php.pid");
+        let fake_php = dir.path().join("php-cgi");
+        std::fs::write(
+            &fake_php,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_php, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.path().join("slow.php");
+        std::fs::write(&script, "<?php sleep(30);").unwrap();
+
+        let config = PhpConfig {
+            binary_path: Some(fake_php.to_string_lossy().into_owned()),
+            max_execution_time: 60,
+            ..PhpConfig::default()
+        };
+        let pool = PhpPool::new(&config);
+
+        // Stand-in for request_timeout: abandon the execution part-way.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            pool.do_execute_simple(&script),
+        )
+        .await;
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("fake php-cgi started")
+            .trim()
+            .parse()
+            .unwrap();
+
+        // Killed means gone, or a zombie awaiting reaping; never still sleeping.
+        let mut alive = true;
+        for _ in 0..50 {
+            match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+                Err(_) => alive = false,
+                Ok(stat) => alive = !stat.contains(") Z "),
+            }
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!alive, "php-cgi child {} outlived its dropped request", pid);
+    }
 
     #[test]
     fn test_find_php_binary() {
