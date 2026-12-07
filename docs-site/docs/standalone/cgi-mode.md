@@ -148,6 +148,12 @@ VeloServe sets all standard CGI variables:
 | `SERVER_SOFTWARE` | `VeloServe/1.0.5` |
 | `REDIRECT_STATUS` | `200` |
 
+`REMOTE_ADDR` and `HTTPS` describe the TCP connection VeloServe accepted.
+`X-Forwarded-For` and `X-Forwarded-Proto` are not honoured — VeloServe has no
+trusted-proxy configuration, so a client could otherwise choose its own
+`REMOTE_ADDR`. They are still passed through as `HTTP_X_FORWARDED_FOR` and
+`HTTP_X_FORWARDED_PROTO` for applications that know they sit behind a proxy.
+
 ## Clean URLs
 
 VeloServe supports clean URLs (WordPress, Laravel, etc.) automatically. When a requested file does not exist and `index.php` is present, the request is routed through `index.php` with `PATH_INFO` set:
