@@ -11,10 +11,11 @@ listen = "0.0.0.0:8080"
 # Number of worker threads ("auto" = CPU count)
 workers = "auto"
 
-# Maximum concurrent connections (accepted, not yet enforced)
+# Maximum concurrent connections (HTTP and HTTPS listeners combined)
 max_connections = 10000
 
-# Keep-alive timeout in seconds (accepted, not yet enforced)
+# How long a connection may hold a slot without a request in flight:
+# TLS handshake, reading a request head, and idle keep-alive time. 0 disables.
 keepalive_timeout = 75
 
 # Request timeout in seconds (accepted, not yet enforced)

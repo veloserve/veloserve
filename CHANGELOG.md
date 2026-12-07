@@ -85,10 +85,15 @@ The `vephp` Unix socket was an unauthenticated "execute this file" service reach
 - A value VeloServe cannot serve is now rejected at config load instead of ignored. `protocols = ["TLSv1.1"]` previously parsed cleanly and changed nothing; it now fails startup with an error naming the value. This covers TLS 1.0/1.1 and SSLv2/v3, which rustls does not implement at all, so silently dropping them left the operator believing a legacy version was enabled when no such handshake could ever succeed. An empty list is rejected for the same reason.
 - The default is unchanged (`["TLSv1.2", "TLSv1.3"]`), so a server that did not set the key behaves exactly as before. A server that *did* set it may now be serving a different — and narrower — set of versions than it was yesterday, which is what it asked for.
 - `[ssl] ocsp_stapling` is still parsed and unimplemented; it is documented as such rather than changed here.
+- Defaults are unchanged (`max_connections = 10000`, `keepalive_timeout = 75`), so a server that was within its documented limits behaves as before — it is now held to them. Set `keepalive_timeout = 0` to restore the previous unbounded behaviour.
+- `[server] request_timeout` is still not enforced anywhere; bounding request *handling* is a separate change.
 
 ### Documentation
 
 - `docs/configuration.md` documented a `[tls]` section (`enable`, `cert_file`, `key_file`, `min_version`, `alpn`) that does not exist in the config schema. Unknown sections are ignored by the TOML parser, so a config copied from the docs produced no TLS and no warning. Replaced with the real `[ssl]` section.
+
+- `[server] max_connections` and `[server] keepalive_timeout` are now enforced. Both keys have been parsed, validated, printed by `veloserve config show` and documented since the config module was written, but no code ever read them: the accept loops spawned an unbounded task per socket and built each connection with no timer, so hyper had no way to apply a header read timeout. A client could open sockets and dribble one header byte at a time until the process ran out of file descriptors and tasks — on shared hosting, one tenant's attacker taking down every tenant. Connections are now capped by a semaphore shared across the HTTP and HTTPS listeners, and a connection that holds a slot without a request in flight is closed after `keepalive_timeout`.
+- The TLS accept loop performed its handshake inside the spawned task with no bound, so a client could hold a connection slot open by starting a handshake and stalling. The handshake is now subject to the same `keepalive_timeout`.
 
 ---
 

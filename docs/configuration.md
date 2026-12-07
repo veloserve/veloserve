@@ -24,10 +24,16 @@ listen = "0.0.0.0:8080"
 # Options: "auto" (uses CPU cores), or specific number like "4"
 workers = "auto"
 
-# Maximum concurrent connections (accepted, not yet enforced)
+# Maximum concurrent connections, across the HTTP and HTTPS listeners combined.
+# At the limit the server stops accepting, leaving new connections in the
+# kernel backlog until a slot frees up. Each listener reserves one slot while
+# waiting for a connection, so keep this comfortably above the listener count.
 max_connections = 10000
 
-# Keep-alive timeout in seconds (accepted, not yet enforced)
+# How long a connection may hold a slot without a request in flight, in
+# seconds. Covers the TLS handshake, reading each request head, and the idle
+# wait between keep-alive requests; a connection that exceeds it is closed.
+# Set to 0 to disable (not recommended — it is what bounds slowloris).
 keepalive_timeout = 75
 
 # Request timeout in seconds (accepted, not yet enforced)
