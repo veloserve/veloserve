@@ -47,6 +47,13 @@
   upgrade; prefix-based invalidation still reaches both schemes.
 - Documented that `X-Forwarded-For` / `X-Forwarded-Proto` are deliberately not
   honoured, since VeloServe has no trusted-proxy configuration.
+- Fixed the page cache dropping every application-set response header on a hit. A
+  cached URL now replays the `Cache-Control`, `X-Frame-Options`,
+  `X-Content-Type-Options`, `ETag` and other headers the origin sent, instead of
+  being security-hardened on a miss and bare on a hit.
+- Cache entries gained a header field, so the on-disk and Redis entry formats
+  changed. Entries written by an earlier build are rejected as a miss and
+  repopulated on the next request; no operator action is needed.
 
 ### vephp worker (security)
 

@@ -3,7 +3,9 @@
 //! Handles incoming HTTP requests similar to Nginx/Apache/LiteSpeed.
 //! Supports static files, PHP processing, and URL rewriting.
 
-use crate::cache::{build_page_cache_key, build_page_cache_key_scoped, CacheManager};
+use crate::cache::{
+    build_page_cache_key, build_page_cache_key_scoped, CacheManager, CachedResponse,
+};
 use crate::config::Config;
 use crate::php::sapi::PhpResponse;
 use crate::php::{ConnectionInfo, PhpPool};
@@ -72,6 +74,37 @@ const INVALIDATION_RATE_LIMIT: usize = 120;
 const INVALIDATION_MAX_TARGETS: usize = 128;
 const INVALIDATION_MAX_GROUPS: usize = 32;
 const INVALIDATION_MAX_TAGS_PER_GROUP: usize = 64;
+
+/// Response headers that must not be stored alongside a cached body: hop-by-hop
+/// headers (RFC 9110 7.6.1), headers describing the transfer rather than the
+/// representation, and the ones `cached_response` regenerates for every reply.
+///
+/// Names are compared against `HeaderName::as_str()`, which is always lowercase.
+const UNCACHEABLE_RESPONSE_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    // Recomputed from the stored body, and zeroed for HEAD.
+    "content-length",
+    // Stored as the entry's own content type.
+    "content-type",
+    // A cached body is served to every client, so a session cookie must never
+    // ride along. `finalize_response` already refuses to cache these responses;
+    // this keeps that true if the caching predicate is ever loosened.
+    "set-cookie",
+    // Regenerated per response.
+    "server",
+    "x-powered-by",
+    "x-cache",
+    // Per-response freshness, meaningless once replayed from cache.
+    "age",
+    "date",
+];
 
 static INVALIDATION_GUARD: Lazy<InvalidationGuard> = Lazy::new(InvalidationGuard::default);
 
@@ -213,8 +246,8 @@ impl RequestHandler {
 
         let cache_context = self.cache_context(&req, &path, vhost);
         if let Some(context) = &cache_context {
-            if let Some((data, content_type)) = self.cache.get_with_metadata(&context.key).await {
-                return self.cached_response(&method, &data, &content_type);
+            if let Some(cached) = self.cache.get_with_metadata(&context.key).await {
+                return self.cached_response(&method, &cached);
             }
         }
 
@@ -1424,15 +1457,21 @@ impl RequestHandler {
     fn cached_response(
         &self,
         method: &Method,
-        body: &[u8],
-        content_type: &str,
+        cached: &CachedResponse,
     ) -> Result<Response<Full<Bytes>>> {
+        let body = cached.data.as_slice();
         let mut builder = Response::builder()
             .status(StatusCode::OK)
-            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_TYPE, cached.content_type.as_str())
             .header("Server", crate::SERVER_NAME)
             .header("X-Powered-By", format!("VeloServe/{}", crate::VERSION))
             .header("X-Cache", "HIT");
+
+        // Replay the headers the application set on the miss, so the same URL
+        // is not security-hardened from origin and bare from cache.
+        for (name, value) in &cached.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
 
         if method == Method::HEAD {
             builder = builder.header(CONTENT_LENGTH, body.len().to_string());
@@ -1488,6 +1527,8 @@ impl RequestHandler {
             return Ok(response);
         }
 
+        let headers = Self::cacheable_response_headers(response.headers());
+
         let (parts, body) = response.into_parts();
         let body = body.collect().await?.to_bytes();
         let body_vec = body.to_vec();
@@ -1497,6 +1538,7 @@ impl RequestHandler {
                 &context.key,
                 body_vec,
                 &content_type,
+                headers,
                 vec![
                     format!("domain:{}", context.domain),
                     format!("path:{}{}", context.domain, context.path),
@@ -1510,6 +1552,22 @@ impl RequestHandler {
             .headers_mut()
             .insert("X-Cache", HeaderValue::from_static("MISS"));
         Ok(response)
+    }
+
+    /// Pick the response headers worth storing next to a cached body.
+    ///
+    /// Everything in `UNCACHEABLE_RESPONSE_HEADERS` is dropped; the rest is
+    /// replayed verbatim by `cached_response`.
+    fn cacheable_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .filter(|(name, _)| !UNCACHEABLE_RESPONSE_HEADERS.contains(&name.as_str()))
+            .filter_map(|(name, value)| {
+                // A value we cannot render back as text can never be replayed.
+                let value = value.to_str().ok()?;
+                Some((name.as_str().to_string(), value.to_string()))
+            })
+            .collect()
     }
 
     // === Response Helpers ===
