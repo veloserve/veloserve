@@ -13,14 +13,14 @@
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 #[cfg(unix)]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
-use crate::pool::WorkerPool;
+use crate::pool::{self, WorkerPool};
 #[cfg(unix)]
 use crate::protocol::{self, PhpRequest, PhpResponse, RequestType};
 #[cfg(unix)]
@@ -42,6 +42,12 @@ const SOCKET_MODE: u32 = 0o660;
 #[cfg(unix)]
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long an Execute request waits for a free worker slot before vephp
+/// answers 503. Short bursts above the worker count queue briefly, as they
+/// would in front of php-fpm, instead of failing outright.
+#[cfg(unix)]
+pub(crate) const SLOT_WAIT: Duration = Duration::from_secs(10);
+
 pub struct PhpWorkerServer {
     config: Config,
     #[cfg(unix)]
@@ -52,6 +58,8 @@ pub struct PhpWorkerServer {
 #[cfg(unix)]
 struct ServerContext {
     pool: Arc<Mutex<WorkerPool>>,
+    /// Signalled whenever a slot is released, to wake one waiting request.
+    slot_freed: Condvar,
     sandbox: Arc<Sandbox>,
     verbose: bool,
 }
@@ -121,6 +129,7 @@ impl PhpWorkerServer {
 
         let context = Arc::new(ServerContext {
             pool: Arc::clone(&self.pool),
+            slot_freed: Condvar::new(),
             sandbox: Arc::new(sandbox),
             verbose: self.config.verbose,
         });
@@ -213,8 +222,49 @@ fn execute(context: &ServerContext, request: &PhpRequest) -> PhpResponse {
         }
     };
 
+    let deadline = std::time::Instant::now() + SLOT_WAIT;
     let mut pool = lock_pool(&context.pool);
-    pool.execute(request, &script)
+    let slot = loop {
+        if let Some(slot) = pool.try_claim() {
+            break slot;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return PhpResponse::error("All PHP workers are busy").with_status(503);
+        }
+        pool = match context.slot_freed.wait_timeout(pool, deadline - now) {
+            Ok((guard, _)) => guard,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+    };
+    drop(pool);
+
+    // Hands the slot back however the run ends, including a panic in it, and
+    // wakes one request waiting for a slot.
+    struct Release<'a> {
+        context: &'a ServerContext,
+        worker_id: usize,
+    }
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            lock_pool(&self.context.pool).release(self.worker_id);
+            self.context.slot_freed.notify_one();
+        }
+    }
+    let _release = Release {
+        context,
+        worker_id: slot.worker_id,
+    };
+
+    // The pool lock is not held here, so requests run concurrently up to the
+    // number of slots.
+    pool::run_php(
+        &slot.php_binary,
+        &slot.memory_limit,
+        slot.max_execution_time,
+        request,
+        &script,
+    )
 }
 
 /// Take the pool lock, recovering from a poisoned mutex.

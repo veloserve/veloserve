@@ -3,7 +3,7 @@
 //! Manages a pool of PHP worker processes for handling concurrent requests.
 //! Uses EA-PHP, CloudLinux alt-PHP, or system php-cgi as the execution engine.
 
-use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -23,8 +23,15 @@ pub struct WorkerPool {
     max_execution_time: u32,
     php_ini: Option<PathBuf>,
     php_binary: PathBuf,
-    /// Overflow requests, each paired with its sandbox-validated script path.
-    request_queue: VecDeque<(PhpRequest, PathBuf)>,
+}
+
+/// What a claimed execution slot needs to run PHP without holding the pool
+/// lock: the lock only guards slot bookkeeping, never the PHP run itself.
+pub struct ExecutionSlot {
+    pub worker_id: usize,
+    pub php_binary: PathBuf,
+    pub memory_limit: String,
+    pub max_execution_time: u32,
 }
 
 impl WorkerPool {
@@ -42,7 +49,6 @@ impl WorkerPool {
             max_execution_time,
             php_ini,
             php_binary,
-            request_queue: VecDeque::new(),
         };
 
         pool.spawn_workers();
@@ -88,32 +94,26 @@ impl WorkerPool {
         })
     }
 
-    /// Run `script` on behalf of `request`.
+    /// Claim a free execution slot, or `None` when every slot is busy.
     ///
-    /// `script` is the path the sandbox already validated and canonicalized;
-    /// `request.script_path` is the caller's unchecked spelling and must not be
-    /// used here.
-    pub fn execute(&mut self, request: &PhpRequest, script: &Path) -> PhpResponse {
-        if let Some(worker) = self.workers.iter_mut().find(|w| !w.busy) {
-            worker.busy = true;
-            let result = run_php(
-                &self.php_binary,
-                &self.memory_limit,
-                self.max_execution_time,
-                request,
-                script,
-            );
+    /// The caller runs PHP with the returned settings after dropping the pool
+    /// lock, then hands the slot back with [`WorkerPool::release`]. Holding the
+    /// lock across the run would serialize every PHP request on the server.
+    pub fn try_claim(&mut self) -> Option<ExecutionSlot> {
+        let worker = self.workers.iter_mut().find(|w| !w.busy)?;
+        worker.busy = true;
+        Some(ExecutionSlot {
+            worker_id: worker.id,
+            php_binary: self.php_binary.clone(),
+            memory_limit: self.memory_limit.clone(),
+            max_execution_time: self.max_execution_time,
+        })
+    }
+
+    /// Return a slot claimed with [`WorkerPool::try_claim`].
+    pub fn release(&mut self, worker_id: usize) {
+        if let Some(worker) = self.workers.iter_mut().find(|w| w.id == worker_id) {
             worker.busy = false;
-            result
-        } else if self.request_queue.len() < 100 {
-            // The validated path is queued alongside the request so that a
-            // future drain runs the checked path rather than re-deriving it
-            // from the caller's unchecked `script_path`.
-            self.request_queue
-                .push_back((request.clone(), script.to_path_buf()));
-            PhpResponse::queued()
-        } else {
-            PhpResponse::error("Worker pool exhausted, request dropped")
         }
     }
 
@@ -121,11 +121,12 @@ impl WorkerPool {
         let total = self.workers.len();
         let busy = self.workers.iter().filter(|w| w.busy).count();
         let available = total - busy;
-        let queued = self.request_queue.len();
 
         format!(
-            "{{\"total_workers\":{},\"busy\":{},\"available\":{},\"queued\":{},\"php_binary\":\"{}\"}}",
-            total, busy, available, queued,
+            "{{\"total_workers\":{},\"busy\":{},\"available\":{},\"php_binary\":\"{}\"}}",
+            total,
+            busy,
+            available,
             self.php_binary.display()
         )
     }
@@ -138,7 +139,7 @@ impl WorkerPool {
     }
 }
 
-fn run_php(
+pub fn run_php(
     php_binary: &Path,
     memory_limit: &str,
     max_execution_time: u32,
@@ -160,12 +161,37 @@ fn run_php(
         cmd.env(key, value);
     }
 
-    match cmd.output() {
+    // php-cgi reads a POST body from stdin, exactly as in VeloServe's CGI mode.
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = cmd.spawn().and_then(|mut child| {
+        let body = request.body.clone();
+        let stdin = child.stdin.take();
+        // Fed from a thread so a large body cannot deadlock against php-cgi
+        // filling its stdout pipe before it has read all of stdin.
+        let writer = std::thread::spawn(move || {
+            if let Some(mut stdin) = stdin {
+                // A script that never reads its body closes the pipe early;
+                // that is not an error worth failing the request over.
+                let _ = stdin.write_all(&body);
+            }
+        });
+        let output = child.wait_with_output();
+        let _ = writer.join();
+        output
+    });
+
+    match output {
         Ok(result) => {
             let stdout = String::from_utf8_lossy(&result.stdout);
             let stderr = String::from_utf8_lossy(&result.stderr);
 
-            if result.status.success() {
+            // Same rule as VeloServe's CGI mode: output wins over the exit
+            // code, so a script that prints an error page and exits non-zero
+            // (a PHP fatal with display_errors on) still reaches the client.
+            if result.status.success() || !result.stdout.is_empty() {
                 PhpResponse::ok(&stdout, &stderr)
             } else {
                 PhpResponse::error(&format!(
@@ -182,5 +208,38 @@ fn run_php(
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool_with(workers: usize) -> WorkerPool {
+        // The idle worker processes are irrelevant here; /bin/true exits at once.
+        WorkerPool::new(
+            workers,
+            "128M".to_string(),
+            30,
+            None,
+            PathBuf::from("/bin/true"),
+        )
+    }
+
+    #[test]
+    fn slots_run_out_and_come_back() {
+        let mut pool = pool_with(2);
+
+        let first = pool.try_claim().expect("first slot");
+        let second = pool.try_claim().expect("second slot");
+        assert_ne!(first.worker_id, second.worker_id);
+        assert!(
+            pool.try_claim().is_none(),
+            "a full pool must refuse, not queue"
+        );
+
+        pool.release(first.worker_id);
+        let again = pool.try_claim().expect("released slot is reusable");
+        assert_eq!(again.worker_id, first.worker_id);
     }
 }
