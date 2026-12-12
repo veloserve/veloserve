@@ -30,6 +30,9 @@
   that long is closed, so it cannot hold a `max_connections` slot forever. Each
   HTTP/2 connection may carry at most 200 concurrent requests.
 - Ordinary HTTP/2 client disconnects are logged at debug level, not error.
+- Fixed the in-memory cache losing track of its size when the same page was
+  stored or purged by several requests at once. The counter could drop below
+  zero, after which the cache looked full and was emptied on every write.
 - Removed the unused cleartext `Server::run_h2`.
 - **Security: the `/api/v1/*` control API now requires a bearer token.** It was
   routed on path prefix alone and dispatched all eight of its routes without
