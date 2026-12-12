@@ -26,6 +26,7 @@ pub mod cli;
 pub mod config;
 mod local_client;
 pub mod php;
+pub mod pid_file;
 pub mod server;
 pub mod vephp_protocol;
 

@@ -23,7 +23,7 @@ impl Accept for TcpListener {
 }
 
 #[cfg(unix)]
-pub(super) use unix::bind_unix;
+pub(super) use unix::{bind_unix, set_mode};
 
 #[cfg(unix)]
 mod unix {
@@ -55,8 +55,12 @@ mod unix {
     pub(in crate::server) async fn bind_unix(path: &Path, mode: u32) -> io::Result<UnixListener> {
         remove_stale_socket(path).await?;
         let listener = UnixListener::bind(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        set_mode(path, mode)?;
         Ok(listener)
+    }
+
+    pub(in crate::server) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
     async fn remove_stale_socket(path: &Path) -> io::Result<()> {

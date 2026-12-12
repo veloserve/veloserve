@@ -19,10 +19,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, error};
 
-use super::{handle_request, idle_timeout, is_benign_connection_error, CacheWarmer, TokioExecutor};
-use crate::cache::CacheManager;
-use crate::config::Config;
-use crate::php::PhpPool;
+use super::{handle_request, idle_timeout, is_benign_connection_error, SharedState, TokioExecutor};
 
 /// Concurrent requests allowed on one connection. `max_connections` counts
 /// connections, so this bounds what a single slot can carry. hyper's default is
@@ -39,17 +36,11 @@ const CHUNK_SIZE: usize = 64 * 1024;
 /// hyper's HTTP/2 server has no counterpart to HTTP/1's `header_read_timeout`,
 /// so `keepalive_timeout` is enforced here. Without it a client could hold a
 /// `max_connections` slot forever by opening a connection and going quiet.
-pub(super) async fn serve<I>(
-    io: TokioIo<I>,
-    remote_addr: SocketAddr,
-    config: Arc<Config>,
-    cache: Arc<CacheManager>,
-    warmer: Arc<CacheWarmer>,
-    php_pool: Arc<PhpPool>,
-) where
+pub(super) async fn serve<I>(io: TokioIo<I>, remote_addr: SocketAddr, shared: Arc<SharedState>)
+where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let idle = idle_timeout(&config);
+    let idle = idle_timeout(&shared.load().config);
     let activity = Arc::new(Activity::new());
 
     let service = {
@@ -57,13 +48,9 @@ pub(super) async fn serve<I>(
         service_fn(move |req: Request<hyper::body::Incoming>| {
             let open = activity.open();
             let is_head = req.method() == Method::HEAD;
-            let config = config.clone();
-            let cache = cache.clone();
-            let warmer = warmer.clone();
-            let php_pool = php_pool.clone();
+            let shared = shared.clone();
             async move {
-                let response =
-                    handle_request(req, remote_addr, config, cache, warmer, php_pool, true).await?;
+                let response = handle_request(req, remote_addr, shared, true).await?;
                 Ok::<_, hyper::Error>(track(response, is_head, open).await)
             }
         })

@@ -87,6 +87,7 @@ After=network.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/veloserve --config /etc/veloserve/veloserve.toml start --foreground
+ExecReload=/usr/local/bin/veloserve --config /etc/veloserve/veloserve.toml config reload --pid $MAINPID
 ExecStop=/bin/kill -TERM $MAINPID
 Restart=on-failure
 RestartSec=5
@@ -130,7 +131,7 @@ case "$1" in
         ;;
     reload)
         echo "Reloading VeloServe configuration..."
-        $VELOSERVE_BIN reload
+        $VELOSERVE_BIN --config $VELOSERVE_CONFIG config reload
         ;;
     *)
         echo "Usage: $0 {start|stop|restart|status|reload}"
