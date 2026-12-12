@@ -24,6 +24,9 @@ use hyper_util::rt::TokioExecutor;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+mod common;
+use common::reserve_local_addr;
+
 /// php-cgi stand-in for vephp: CGI headers, then what it was given.
 const VEPHP_FAKE_PHP: &str = r#"#!/bin/sh
 printf 'Content-Type: text/plain\r\nX-Frame-Options: SAMEORIGIN\r\n\r\n'
@@ -281,11 +284,4 @@ async fn wait_until_ready(addr: SocketAddr) -> Result<()> {
         "veloserve did not become ready on {}",
         addr
     ))
-}
-
-fn reserve_local_addr() -> Result<SocketAddr> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind ephemeral port")?;
-    let addr = listener.local_addr().context("read local addr")?;
-    drop(listener);
-    Ok(addr)
 }

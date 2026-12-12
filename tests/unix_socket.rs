@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tempfile::TempDir;
+
+mod common;
+use common::reserve_local_addr;
 
 /// Obviously-fake credential; never a real secret.
 const TOKEN: &str = "integration-test-token";
@@ -146,10 +149,6 @@ fn request<S: Read + Write>(
     Ok(response)
 }
 
-fn free_tcp_addr() -> Result<SocketAddr> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?)
-}
-
 fn mode(path: &Path) -> Result<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
 }
@@ -173,7 +172,7 @@ fn serves_files_and_php_over_a_unix_socket() -> Result<()> {
 
 #[test]
 fn listens_on_tcp_and_unix_together() -> Result<()> {
-    let tcp = free_tcp_addr()?;
+    let tcp = reserve_local_addr()?;
     let site = Site::new(&format!(
         "listen = [\"{tcp}\", \"unix:SOCK\"]\nunix_socket_mode = \"0600\""
     ))?;

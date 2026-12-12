@@ -18,6 +18,9 @@ use hyper_util::rt::TokioExecutor;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+mod common;
+use common::reserve_local_addr;
+
 /// Obviously-fake credential; never a real secret.
 const TEST_API_TOKEN: &str = "integration-test-token";
 
@@ -342,13 +345,6 @@ async fn request(
     let status = response.status();
     let _ = response.into_body().collect().await.context("read body")?;
     Ok(status)
-}
-
-fn reserve_local_addr() -> Result<SocketAddr> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind ephemeral port")?;
-    let addr = listener.local_addr().context("read local addr")?;
-    drop(listener);
-    Ok(addr)
 }
 
 async fn wait_until_ready(addr: SocketAddr) -> Result<()> {
