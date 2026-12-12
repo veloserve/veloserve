@@ -109,6 +109,26 @@ The `vephp` Unix socket was an unauthenticated "execute this file" service reach
 - `[server] max_connections` and `[server] keepalive_timeout` are now enforced. Both keys have been parsed, validated, printed by `veloserve config show` and documented since the config module was written, but no code ever read them: the accept loops spawned an unbounded task per socket and built each connection with no timer, so hyper had no way to apply a header read timeout. A client could open sockets and dribble one header byte at a time until the process ran out of file descriptors and tasks — on shared hosting, one tenant's attacker taking down every tenant. Connections are now capped by a semaphore shared across the HTTP and HTTPS listeners, and a connection that holds a slot without a request in flight is closed after `keepalive_timeout`.
 - The TLS accept loop performed its handshake inside the spawned task with no bound, so a client could hold a connection slot open by starting a handshake and stalling. The handshake is now subject to the same `keepalive_timeout`.
 
+### PHP socket mode (vephp)
+
+- **`[php] mode = "socket"` now actually uses vephp** (#73). Previously it only
+  checked that the socket file existed and then ran php-cgi itself as the
+  VeloServe user, so none of vephp's isolation applied: not the `--docroot`
+  sandbox, not the per-user worker. VeloServe now sends each PHP request
+  (CGI environment and body) to vephp over the framed protocol and parses
+  php-cgi's output exactly as in CGI mode. If vephp is down the request fails
+  with a 500; there is no fallback to running PHP in-process.
+- vephp fixes found along the way:
+  - Every PHP request was serialized: the pool lock was held for the whole
+    php-cgi run. Requests now run concurrently up to `--workers`.
+  - POST bodies never reached PHP: php-cgi was started with an empty stdin.
+  - A full pool returned `202` with an empty body and the request was never
+    run. Requests now wait up to 10 seconds for a free worker, then get a 503.
+  - When PHP exited non-zero, its output was discarded; it is now returned,
+    matching CGI mode (a PHP fatal error page reaches the browser).
+- The vephp wire protocol moved into the library (`veloserve::vephp_protocol`)
+  so VeloServe and vephp share one definition.
+
 ---
 
 - `[server] request_timeout` is now enforced. The key has been parsed, defaulted to 60, printed by `veloserve config show` and documented since the config module was written, but nothing ever read it, so a request had no upper bound on how long it could run. The clearest way to reach that: `RequestHandler::handle` collects the whole request body before routing, so a client that sends a `Content-Length` and then stops sending pins a connection and its task indefinitely — no PHP and no large file needed, just an unfinished upload. Request handling is now bounded, and a request that exceeds the limit is answered with 504 Gateway Timeout.
