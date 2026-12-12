@@ -2,9 +2,27 @@
 //!
 //! Handles TOML-based configuration for the server.
 
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
+
+/// Environment override for the control-API token.
+///
+/// Read once: the process environment does not change while the server runs,
+/// and `resolved_api_token` is consulted on every `/api/v1/*` request.
+static API_TOKEN_ENV: Lazy<Option<String>> =
+    Lazy::new(|| non_empty(std::env::var(API_TOKEN_ENV_VAR).ok()));
+
+/// Environment variable holding an additional control-API token
+pub const API_TOKEN_ENV_VAR: &str = "VELOSERVE_API_TOKEN";
+
+/// Trim a configured value and treat blank as unset
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -31,6 +49,10 @@ pub struct Config {
     #[serde(default)]
     pub cache: CacheConfig,
 
+    /// Control API settings
+    #[serde(default)]
+    pub api: ApiConfig,
+
     /// SSL/TLS settings
     #[serde(default)]
     pub ssl: Option<SslConfig>,
@@ -46,6 +68,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             php: PhpConfig::default(),
             cache: CacheConfig::default(),
+            api: ApiConfig::default(),
             ssl: None,
             virtualhost: vec![],
         }
@@ -77,6 +100,18 @@ impl Config {
             ));
         }
 
+        // A body cap that cannot be parsed would silently fall back to a
+        // different limit than the operator wrote down, so refuse to start.
+        match parse_byte_size(&self.server.max_body_size) {
+            Some(0) | None => {
+                return Err(ConfigError::ValidationError(format!(
+                    "max_body_size must be a positive size such as \"100M\", got \"{}\"",
+                    self.server.max_body_size
+                )));
+            }
+            Some(_) => {}
+        }
+
         // Validate PHP settings
         if self.php.workers == 0 {
             return Err(ConfigError::ValidationError(
@@ -91,6 +126,12 @@ impl Config {
                     "SSL cert and key paths must be specified".to_string(),
                 ));
             }
+
+            // `protocols` is a security setting. Accepting a value we cannot
+            // apply would leave the operator believing a version is disabled
+            // when it is not, so an unusable list refuses to start.
+            ssl.protocol_versions()
+                .map_err(ConfigError::ValidationError)?;
         }
 
         Ok(())
@@ -149,6 +190,90 @@ impl Default for ServerConfig {
             max_body_size: default_max_body_size(),
         }
     }
+}
+
+/// Control API (`/api/v1/*`) configuration
+///
+/// The control API purges caches, queues crawls, registers sites and reports the
+/// server configuration, and it answers on the same listener as customer sites.
+/// It is therefore credentialed: callers present `Authorization: Bearer <token>`
+/// and the token must appear in `tokens` (or `VELOSERVE_API_TOKEN`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiConfig {
+    /// Bearer tokens accepted by the control API
+    ///
+    /// The WHM plugin owns this list: creating or revoking a token in
+    /// *WHM → VeloServe → Settings* rewrites this block and reloads the server.
+    /// Standalone operators can set it by hand or use `VELOSERVE_API_TOKEN`.
+    #[serde(default)]
+    pub tokens: Vec<String>,
+}
+
+impl ApiConfig {
+    /// Every token that authenticates a control-API request
+    ///
+    /// `VELOSERVE_API_TOKEN` is additive rather than an override: a cPanel box
+    /// carries WHM-issued tokens in the config file, and the environment is how a
+    /// standalone deployment supplies one without writing the secret to disk.
+    /// Blank entries are dropped so an empty string can never be a credential.
+    pub fn accepted_tokens(&self) -> impl Iterator<Item = &str> {
+        API_TOKEN_ENV.as_deref().into_iter().chain(
+            self.tokens
+                .iter()
+                .map(|token| token.trim())
+                .filter(|token| !token.is_empty()),
+        )
+    }
+
+    /// Whether any credential exists, i.e. whether the control API is usable
+    pub fn is_enabled(&self) -> bool {
+        self.accepted_tokens().next().is_some()
+    }
+
+    /// Tokens from the config file alone, ignoring the environment
+    #[cfg(test)]
+    fn configured_tokens(&self) -> Vec<&str> {
+        self.tokens
+            .iter()
+            .map(|token| token.trim())
+            .filter(|token| !token.is_empty())
+            .collect()
+    }
+}
+
+impl ServerConfig {
+    /// `max_body_size` resolved to a byte count.
+    ///
+    /// `Config::validate` rejects an unparsable value at load time, so the
+    /// fallback only applies to a `ServerConfig` assembled in code.
+    pub fn max_body_size_bytes(&self) -> u64 {
+        parse_byte_size(&self.max_body_size).unwrap_or(DEFAULT_MAX_BODY_SIZE_BYTES)
+    }
+}
+
+const DEFAULT_MAX_BODY_SIZE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Parse a size string such as `100M`, `512K`, `2G` or a plain byte count.
+///
+/// Returns `None` for anything unparsable, so a typo surfaces as a validation
+/// error instead of quietly becoming some other limit.
+fn parse_byte_size(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    // Accept both "100M" and "100MB".
+    let trimmed = trimmed.strip_suffix(['b', 'B']).unwrap_or(trimmed);
+
+    let (digits, multiplier) = match trimmed.as_bytes().last()? {
+        b'k' | b'K' => (&trimmed[..trimmed.len() - 1], 1024),
+        b'm' | b'M' => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
+        b'g' | b'G' => (&trimmed[..trimmed.len() - 1], 1024 * 1024 * 1024),
+        _ => (trimmed, 1),
+    };
+
+    digits
+        .trim_end()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(multiplier)
 }
 
 fn default_listen() -> String {
@@ -461,6 +586,62 @@ fn default_protocols() -> Vec<String> {
     vec!["TLSv1.2".to_string(), "TLSv1.3".to_string()]
 }
 
+/// A TLS protocol version VeloServe can serve.
+///
+/// Kept free of `rustls` types so the config module stays independent of the
+/// TLS backend; `server::tls` maps these onto rustls' version constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsVersion {
+    Tls12,
+    Tls13,
+}
+
+impl SslConfig {
+    /// Parse `protocols` into the versions to enable, in config order.
+    ///
+    /// `Err` carries a message suitable for a validation error. Duplicates are
+    /// collapsed rather than rejected — repeating a version is harmless and
+    /// says the same thing as listing it once.
+    pub fn protocol_versions(&self) -> Result<Vec<TlsVersion>, String> {
+        if self.protocols.is_empty() {
+            return Err(
+                "ssl.protocols must list at least one protocol (\"TLSv1.2\", \"TLSv1.3\")"
+                    .to_string(),
+            );
+        }
+
+        let mut versions: Vec<TlsVersion> = Vec::with_capacity(self.protocols.len());
+        for raw in &self.protocols {
+            let version = parse_tls_version(raw).ok_or_else(|| {
+                format!(
+                    "ssl.protocols contains \"{}\"; VeloServe serves only \"TLSv1.2\" and \
+                     \"TLSv1.3\" (TLS 1.0/1.1 and SSLv2/v3 are not supported)",
+                    raw
+                )
+            })?;
+            if !versions.contains(&version) {
+                versions.push(version);
+            }
+        }
+
+        Ok(versions)
+    }
+}
+
+/// Map a configured protocol name onto a version, or `None` if unsupported.
+///
+/// Both the `TLSv1.2` spelling used throughout the docs and the shorter
+/// `TLS1.2` are accepted, case-insensitively. Anything else — including the
+/// legacy versions rustls cannot speak — is rejected by the caller rather than
+/// skipped, so a typo cannot quietly widen what the server accepts.
+fn parse_tls_version(raw: &str) -> Option<TlsVersion> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tlsv1.2" | "tls1.2" => Some(TlsVersion::Tls12),
+        "tlsv1.3" | "tls1.3" => Some(TlsVersion::Tls13),
+        _ => None,
+    }
+}
+
 /// Virtual host configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualHostConfig {
@@ -490,9 +671,43 @@ pub struct VirtualHostConfig {
     #[serde(default = "default_index_files")]
     pub index: Vec<String>,
 
-    /// Error pages
-    #[serde(default)]
+    /// Error pages, keyed by HTTP status code: `{ 404 = "/404.html" }`
+    #[serde(default, deserialize_with = "deserialize_error_pages")]
     pub error_pages: std::collections::HashMap<u16, String>,
+}
+
+/// Deserialize `error_pages` from TOML.
+///
+/// TOML table keys are always strings, so `404 = "/404.html"` arrives as the
+/// string `"404"` and cannot map straight onto `u16`. Parse it here and reject
+/// anything that is not a status code, rather than silently dropping the entry.
+fn deserialize_error_pages<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<u16, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let raw = std::collections::HashMap::<String, String>::deserialize(deserializer)?;
+    let mut pages = std::collections::HashMap::with_capacity(raw.len());
+
+    for (status, page) in raw {
+        let code: u16 = status.parse().map_err(|_| {
+            D::Error::custom(format!("error_pages key '{}' is not a number", status))
+        })?;
+
+        if !(400..=599).contains(&code) {
+            return Err(D::Error::custom(format!(
+                "error_pages key '{}' is not a 4xx or 5xx status code",
+                status
+            )));
+        }
+
+        pages.insert(code, page);
+    }
+
+    Ok(pages)
 }
 
 fn default_index_files() -> Vec<String> {
@@ -534,6 +749,69 @@ mod tests {
     }
 
     #[test]
+    fn test_api_tokens_default_to_empty() {
+        // The control API is off until an operator opts in.
+        assert!(ApiConfig::default().configured_tokens().is_empty());
+    }
+
+    #[test]
+    fn test_configured_tokens_are_trimmed() {
+        let config = ApiConfig {
+            tokens: vec!["  padded-token  ".to_string()],
+        };
+        assert_eq!(config.configured_tokens(), vec!["padded-token"]);
+    }
+
+    #[test]
+    fn test_blank_tokens_are_dropped() {
+        // A blank entry must not become a credential a caller can present.
+        let config = ApiConfig {
+            tokens: vec![
+                "".to_string(),
+                "   ".to_string(),
+                "\t\n".to_string(),
+                "real-token".to_string(),
+            ],
+        };
+        assert_eq!(config.configured_tokens(), vec!["real-token"]);
+    }
+
+    #[test]
+    fn test_api_tokens_parse_from_the_block_the_whm_plugin_writes() {
+        // Shape produced by cpanel/whm/veloserve.cgi `sync_tokens_to_config`.
+        let toml = r#"
+            [server]
+            listen = "127.0.0.1:9000"
+
+            [api]
+            tokens = [
+              "aaaabbbbccccddddeeeeffff00001111",
+              "1111000fffeeeeddddccccbbbbaaaa22",
+            ]
+        "#;
+        let config: Config = toml::from_str(toml).expect("parse config");
+        assert_eq!(
+            config.api.configured_tokens(),
+            vec![
+                "aaaabbbbccccddddeeeeffff00001111",
+                "1111000fffeeeeddddccccbbbbaaaa22"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_config_without_api_block_still_parses() {
+        // Existing installs have no [api] section; they must load and simply
+        // leave the control API disabled.
+        let toml = r#"
+            [server]
+            listen = "127.0.0.1:9000"
+        "#;
+        let config: Config = toml::from_str(toml).expect("parse config");
+        assert!(config.api.configured_tokens().is_empty());
+    }
+
+    #[test]
     fn test_parse_config() {
         let toml = r#"
             [server]
@@ -559,6 +837,54 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_byte_size() {
+        assert_eq!(parse_byte_size("100M"), Some(100 * 1024 * 1024));
+        assert_eq!(parse_byte_size("100MB"), Some(100 * 1024 * 1024));
+        assert_eq!(parse_byte_size(" 512k "), Some(512 * 1024));
+        assert_eq!(parse_byte_size("2G"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("1048576"), Some(1_048_576));
+        assert_eq!(parse_byte_size("0"), Some(0));
+
+        assert_eq!(parse_byte_size(""), None);
+        assert_eq!(parse_byte_size("M"), None);
+        assert_eq!(parse_byte_size("100 megabytes"), None);
+        assert_eq!(parse_byte_size("-1"), None);
+        // Would overflow u64 rather than wrap to a small limit.
+        assert_eq!(parse_byte_size("18446744073709551615G"), None);
+    }
+
+    #[test]
+    fn test_max_body_size_bytes() {
+        let config = Config::default();
+        assert_eq!(config.server.max_body_size_bytes(), 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_rejects_unparsable_max_body_size() {
+        let toml = r#"
+            [server]
+            max_body_size = "100 megabytes"
+        "#;
+
+        let err = Config::from_str(toml).expect_err("unparsable max_body_size must be rejected");
+        assert!(
+            err.to_string().contains("max_body_size"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_rejects_zero_max_body_size() {
+        let toml = r#"
+            [server]
+            max_body_size = "0"
+        "#;
+
+        assert!(Config::from_str(toml).is_err());
+    }
+
+    #[test]
     fn test_worker_threads() {
         let mut config = Config::default();
         config.server.workers = "4".to_string();
@@ -566,5 +892,163 @@ mod tests {
 
         config.server.workers = "auto".to_string();
         assert!(config.worker_threads() > 0);
+    }
+
+    fn ssl_config_with(protocols: &[&str]) -> SslConfig {
+        SslConfig {
+            cert: "/etc/veloserve/ssl/cert.pem".to_string(),
+            key: "/etc/veloserve/ssl/key.pem".to_string(),
+            protocols: protocols.iter().map(|p| p.to_string()).collect(),
+            ocsp_stapling: false,
+        }
+    }
+
+    #[test]
+    fn test_default_protocols_parse_to_both_versions() {
+        let ssl = SslConfig {
+            protocols: default_protocols(),
+            ..ssl_config_with(&[])
+        };
+        assert_eq!(
+            ssl.protocol_versions().unwrap(),
+            vec![TlsVersion::Tls12, TlsVersion::Tls13]
+        );
+    }
+
+    #[test]
+    fn test_protocol_versions_are_order_preserving_and_deduped() {
+        let ssl = ssl_config_with(&["TLSv1.3", "TLSv1.2", "tls1.3"]);
+        assert_eq!(
+            ssl.protocol_versions().unwrap(),
+            vec![TlsVersion::Tls13, TlsVersion::Tls12]
+        );
+    }
+
+    #[test]
+    fn test_protocol_version_spellings() {
+        assert_eq!(parse_tls_version("TLSv1.2"), Some(TlsVersion::Tls12));
+        assert_eq!(parse_tls_version("tlsv1.2"), Some(TlsVersion::Tls12));
+        assert_eq!(parse_tls_version("TLS1.2"), Some(TlsVersion::Tls12));
+        assert_eq!(parse_tls_version(" TLSv1.3 "), Some(TlsVersion::Tls13));
+
+        // Legacy versions rustls cannot speak must not be silently dropped.
+        assert_eq!(parse_tls_version("TLSv1.1"), None);
+        assert_eq!(parse_tls_version("TLSv1.0"), None);
+        assert_eq!(parse_tls_version("SSLv3"), None);
+        assert_eq!(parse_tls_version("TLSv1.4"), None);
+        assert_eq!(parse_tls_version(""), None);
+    }
+
+    #[test]
+    fn test_rejects_unsupported_protocol() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+            protocols = ["TLSv1.1", "TLSv1.2"]
+        "#;
+
+        let err = Config::from_str(toml).expect_err("TLSv1.1 must be rejected, not ignored");
+        assert!(
+            err.to_string().contains("TLSv1.1"),
+            "error should name the offending value: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_rejects_empty_protocol_list() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+            protocols = []
+        "#;
+
+        assert!(Config::from_str(toml).is_err());
+    }
+
+    #[test]
+    fn test_accepts_single_protocol() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+            protocols = ["TLSv1.3"]
+        "#;
+
+        let config = Config::from_str(toml).expect("TLSv1.3-only is a valid configuration");
+        let ssl = config.ssl.expect("[ssl] section parsed");
+        assert_eq!(ssl.protocol_versions().unwrap(), vec![TlsVersion::Tls13]);
+    }
+
+    #[test]
+    fn test_omitted_protocols_defaults_to_both() {
+        let toml = r#"
+            [ssl]
+            cert = "/etc/veloserve/ssl/cert.pem"
+            key = "/etc/veloserve/ssl/key.pem"
+        "#;
+
+        let config = Config::from_str(toml).expect("protocols is optional");
+        let ssl = config.ssl.expect("[ssl] section parsed");
+        assert_eq!(
+            ssl.protocol_versions().unwrap(),
+            vec![TlsVersion::Tls12, TlsVersion::Tls13]
+        );
+    }
+
+    #[test]
+    fn test_parse_error_pages() {
+        let toml = r#"
+            [[virtualhost]]
+            domain = "example.com"
+            root = "/var/www/html"
+            error_pages = { 404 = "/404.html", 500 = "/500.html" }
+        "#;
+
+        let config = Config::from_str(toml).unwrap();
+        let vhost = &config.virtualhost[0];
+        assert_eq!(
+            vhost.error_pages.get(&404).map(String::as_str),
+            Some("/404.html")
+        );
+        assert_eq!(
+            vhost.error_pages.get(&500).map(String::as_str),
+            Some("/500.html")
+        );
+    }
+
+    #[test]
+    fn test_error_pages_default_to_empty() {
+        let toml = r#"
+            [[virtualhost]]
+            domain = "example.com"
+            root = "/var/www/html"
+        "#;
+
+        let config = Config::from_str(toml).unwrap();
+        assert!(config.virtualhost[0].error_pages.is_empty());
+    }
+
+    #[test]
+    fn test_error_pages_reject_invalid_status_codes() {
+        for key in ["notanumber", "200", "999"] {
+            let toml = format!(
+                r#"
+                [[virtualhost]]
+                domain = "example.com"
+                root = "/var/www/html"
+                error_pages = {{ {} = "/page.html" }}
+                "#,
+                key
+            );
+
+            assert!(
+                Config::from_str(&toml).is_err(),
+                "error_pages key '{}' should be rejected",
+                key
+            );
+        }
     }
 }

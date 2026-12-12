@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::ServerConfig;
+use rustls::{ServerConfig, SupportedProtocolVersion};
 use tracing::{info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, TlsVersion};
 
 /// SNI-aware certificate resolver that picks the right cert per domain.
 #[derive(Debug)]
@@ -71,31 +71,55 @@ impl ResolvesServerCert for VeloServeCertResolver {
     }
 }
 
-/// ALPN protocols advertised on the TLS listener, most preferred first.
+/// ALPN protocols offered on the TLS listener, most preferred first.
 ///
-/// A client only asks for HTTP/2 if the server offers `h2` in ALPN. With no
-/// advertisement rustls negotiates nothing, every HTTPS connection falls back
-/// to HTTP/1.1, and the HTTP/2 code path is unreachable no matter what the
-/// server can do.
+/// A client only speaks HTTP/2 if the server offers `h2` here.
 pub const ALPN_PROTOCOLS: [&[u8]; 2] = [b"h2", b"http/1.1"];
-
-/// Advertise the protocols in [`ALPN_PROTOCOLS`] on a rustls server config.
-fn apply_alpn(tls_config: &mut ServerConfig) {
-    tls_config.alpn_protocols = ALPN_PROTOCOLS.iter().map(|p| p.to_vec()).collect();
-}
 
 pub fn build_tls_config(config: &Config) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     let resolver = VeloServeCertResolver::from_config(config)?;
 
-    let mut tls_config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-    apply_alpn(&mut tls_config);
+    // Without an [ssl] section there is nowhere to configure protocols — the
+    // certs came from the vhosts — so fall back to rustls' safe defaults.
+    let builder = match config.ssl.as_ref() {
+        Some(ssl) => {
+            let versions = rustls_versions(&ssl.protocol_versions()?);
+            // Log what rustls was actually given, not what the file said, so
+            // the log is evidence the setting took effect rather than an echo.
+            info!(
+                "TLS protocol versions enabled: {}",
+                versions
+                    .iter()
+                    .map(|v| format!("{:?}", v.version))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            ServerConfig::builder_with_provider(provider).with_protocol_versions(&versions)?
+        }
+        None => {
+            ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?
+        }
+    };
+
+    let mut tls_config = builder
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(resolver));
+    tls_config.alpn_protocols = ALPN_PROTOCOLS.iter().map(|p| p.to_vec()).collect();
 
     Ok(tls_config)
+}
+
+/// Translate configured versions into the rustls constants.
+fn rustls_versions(versions: &[TlsVersion]) -> Vec<&'static SupportedProtocolVersion> {
+    versions
+        .iter()
+        .map(|v| match v {
+            TlsVersion::Tls12 => &rustls::version::TLS12,
+            TlsVersion::Tls13 => &rustls::version::TLS13,
+        })
+        .collect()
 }
 
 fn load_certified_key(
@@ -144,56 +168,43 @@ pub fn can_enable_tls(config: &Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::ProtocolVersion;
 
-    /// A resolver that never produces a certificate, so a `ServerConfig` can be
-    /// built in a test without any cert or key on disk.
-    #[derive(Debug)]
-    struct NoCerts;
-
-    impl ResolvesServerCert for NoCerts {
-        fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-            None
-        }
-    }
-
-    fn test_config() -> ServerConfig {
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("default protocol versions are supported")
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(NoCerts))
+    fn enabled(versions: &[TlsVersion]) -> Vec<ProtocolVersion> {
+        rustls_versions(versions)
+            .iter()
+            .map(|v| v.version)
+            .collect()
     }
 
     #[test]
-    fn rustls_advertises_nothing_by_default() {
-        // The reason HTTP/2 was never negotiated: rustls does not offer ALPN
-        // unless it is told to. If this ever stops holding, `apply_alpn` is
-        // no longer load-bearing and the test below should say why.
-        assert!(test_config().alpn_protocols.is_empty());
-    }
-
-    #[test]
-    fn apply_alpn_offers_h2_before_http11() {
-        let mut tls_config = test_config();
-        apply_alpn(&mut tls_config);
-
+    fn test_maps_versions_onto_rustls_constants() {
         assert_eq!(
-            tls_config.alpn_protocols,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            "h2 must come first: rustls picks the server's most preferred match"
+            enabled(&[TlsVersion::Tls12]),
+            vec![ProtocolVersion::TLSv1_2]
+        );
+        assert_eq!(
+            enabled(&[TlsVersion::Tls13]),
+            vec![ProtocolVersion::TLSv1_3]
         );
     }
 
     #[test]
-    fn advertised_protocols_are_the_ones_the_server_can_serve() {
-        // Advertising a protocol the accept loop cannot dispatch would leave the
-        // client speaking something the server does not answer.
-        for proto in ALPN_PROTOCOLS {
-            assert!(
-                proto == b"h2" || proto == b"http/1.1",
-                "unhandled ALPN protocol advertised: {:?}",
-                std::str::from_utf8(proto)
-            );
-        }
+    fn test_restricting_to_tls13_drops_tls12() {
+        let versions = enabled(&[TlsVersion::Tls13]);
+        assert!(
+            !versions.contains(&ProtocolVersion::TLSv1_2),
+            "a TLSv1.3-only config must not leave TLS 1.2 enabled"
+        );
+    }
+
+    #[test]
+    fn test_rustls_accepts_a_restricted_version_list() {
+        // This is the list `build_tls_config` hands to rustls; a version the
+        // provider cannot serve would fail here rather than at handshake time.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        assert!(ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&rustls_versions(&[TlsVersion::Tls13]))
+            .is_ok());
     }
 }

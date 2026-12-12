@@ -14,11 +14,12 @@ cert = "/etc/veloserve/ssl/cert.pem"
 key = "/etc/veloserve/ssl/key.pem"
 ```
 
-:::warning Earlier versions of this page documented a `[tls]` section with
-`enable`, `cert_file`, `key_file`, `min_version` and `alpn` keys. No such
-section exists in the config schema, and unknown sections are ignored silently
-by the TOML parser — a config copied from it produced no TLS and no warning.
-Use `[server] listen_ssl` together with `[ssl]` as shown above.
+:::warning
+
+Earlier versions of this page documented a `[tls]` section. It does not exist,
+and the server ignores unknown sections without a warning, so a config copied
+from it served no TLS. Use `[server] listen_ssl` with `[ssl]` as shown above.
+
 :::
 
 ## HTTP/2
@@ -33,6 +34,10 @@ listener advertises `h2` and `http/1.1`, in that order, on every connection:
 There is no key to turn ALPN off or to reorder the list. HTTP/2 is only offered
 on the HTTPS listener — the plaintext `listen` port is always HTTP/1.1, as
 VeloServe does not implement h2c (cleartext HTTP/2) or HTTP/3.
+
+An HTTP/2 connection with no open request is closed after `[server]
+keepalive_timeout` seconds. Each connection can carry up to 200 requests at once,
+and counts once towards `max_connections`.
 
 ## Global SSL (Fallback Certificate)
 

@@ -13,6 +13,7 @@ VeloServe can be configured using environment variables. These override config f
 | `VELOSERVE_KEEPALIVE_TIMEOUT` | Keep-alive timeout (seconds) | `75` | `120` |
 | `VELOSERVE_REQUEST_TIMEOUT` | Request timeout (seconds) | `60` | `30` |
 | `VELOSERVE_MAX_BODY_SIZE` | Max request body size | `100M` | `1G` |
+| `VELOSERVE_API_TOKEN` | Bearer token for the `/api/v1/*` control API, accepted alongside `[api] tokens`; the control API is refused entirely while no token is set anywhere | - | `a-generated-secret` |
 
 ## PHP Variables
 

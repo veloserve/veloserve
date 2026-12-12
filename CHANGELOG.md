@@ -2,24 +2,134 @@
 
 ## Unreleased
 
-### Fixed
-
-- **HTTP/2 is now actually negotiated on HTTPS connections.** The server has advertised HTTP/2 since the first release — the README feature list and roadmap, the crate docs and the docs-site SSL page all claim it — but `build_tls_config` never set `alpn_protocols`, so rustls offered no ALPN at all and no client ever asked for h2. The TLS accept loop then served every connection with `http1::Builder` regardless. The HTTPS listener now advertises `h2` and `http/1.1` and dispatches each connection to `http2::Builder` or `http1::Builder` based on what ALPN settled on. Clients that send no ALPN extension continue to be served HTTP/1.1.
-- Removed `Server::run_h2`, a cleartext HTTP/2 accept loop that carried `#[allow(dead_code)]` and had no callers anywhere in the tree. It took a plain `TcpListener`, so it could only ever have served h2c, which nothing configures; the HTTPS loop above now covers HTTP/2 properly.
-- Ordinary HTTP/2 client disconnects no longer log at error level. `is_connection_closed_error` only unwrapped one layer and looked for an `io::Error`, but hyper delivers HTTP/2 failures as an `h2::Error` whose `source()` is always empty, so the io error underneath was unreachable. Every h2 peer that hung up would have logged `TLS connection error` — on a protocol that multiplexes, that is once per connection at error level. Clean `GOAWAY`/`RST_STREAM` with `NO_ERROR` or `CANCEL` is now recognised as a normal close too. HTTP/1.1 logging is unchanged.
-
 ### Security
 
-- The HTTP/2 listener caps concurrent streams per connection (`SETTINGS_MAX_CONCURRENT_STREAMS = 200`). One HTTP/2 connection multiplexes many requests, so without a cap a single socket can carry unbounded in-flight requests that no connection-count limit would see. The value matches hyper's current default; hyper documents that default as unstable and asks callers to set their own, so it is now pinned explicitly rather than inherited.
+- Fixed a path traversal that let any unauthenticated request read **and execute** files outside the virtual host's document root. `resolve_path` stripped the leading `/` before percent-decoding, so an encoded separator (`/%2Fetc%2Fpasswd`) decoded into a root component afterwards and `Path::join` discarded the document root entirely. On shared hosting that meant reading — and, for a `.php` target, running — another tenant's files. Request paths are now decoded first and reduced to their normal components only, and the resolved path is checked against the canonicalized document root before anything is served or executed.
+- As part of that check, a symlink under the document root that points outside it is no longer followed; such a request now returns 403 instead of serving the target.
+- The same check now covers directory index files and the front-controller `index.php`, so a symlinked `index.html` inside a directory under the root can no longer point at another tenant's file.
 
-### Documentation
+### VeloServe server
 
-- `docs-site/docs/configuration/ssl-tls.md` documented a `[tls]` section (`enable`, `cert_file`, `key_file`, `min_version`, `alpn`) that does not exist in the config schema. Unknown sections are ignored by the TOML parser, so a config copied from that page produced no TLS and no warning — and its `alpn` key implied ALPN was configurable and on. Replaced with a note about the real `[ssl]` section and a description of how HTTP/2 is negotiated.
+- **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised
+  in the docs but never offered in ALPN, and the TLS accept loop served every
+  connection as HTTP/1.1. The HTTPS listener now offers `h2` and `http/1.1`;
+  clients that send no ALPN extension still get HTTP/1.1. No configuration is
+  needed, and the plaintext listener stays HTTP/1.1 only.
+- HTTP/2 requests are routed, cached and passed to PHP by their `:authority`,
+  exactly like a `Host` header, and `Cookie` headers split by the client are
+  joined again before the cache and PHP see them. An HTTP/1.1 request with an
+  absolute URI is now handled the same way, so its authority wins over `Host`.
+- `keepalive_timeout` applies to HTTP/2: a connection with no open request for
+  that long is closed, so it cannot hold a `max_connections` slot forever. Each
+  HTTP/2 connection may carry at most 200 concurrent requests.
+- Ordinary HTTP/2 client disconnects are logged at debug level, not error.
+- Removed the unused cleartext `Server::run_h2`.
+- **Security: the `/api/v1/*` control API now requires a bearer token.** It was
+  routed on path prefix alone and dispatched all eight of its routes without
+  checking any credential, on the same public listener that serves customer
+  sites. A bare `GET https://any-site/api/v1/cache/purge` from anywhere on the
+  internet dropped the entire shared cache for every tenant on the box; `warm`
+  let an anonymous caller queue arbitrary crawls, `wordpress/register` let anyone
+  register a site, and `status` / `cache/config` handed out the server
+  configuration (including `redis_url`) to whoever asked.
+- Tokens are read from `[api] tokens` — the block the WHM plugin has been writing
+  since 1.0.6 and the server never read — so tokens already issued in *WHM →
+  VeloServe → Settings* start working with no migration. `VELOSERVE_API_TOKEN` is
+  accepted alongside that list for standalone deployments that would rather not
+  put the secret in a config file. Presented tokens are compared in constant time
+  against every configured token.
+- **Breaking for unconfigured servers, deliberately:** with no token configured
+  anywhere the control API refuses every request with `503` rather than serving
+  it anonymously, and logs a warning at startup. A request with a missing or
+  wrong token gets `401` with `WWW-Authenticate: Bearer`. `/health`, `/healthz`
+  and all site content are unaffected.
+- The WordPress plugin already sent `Authorization: Bearer <api_token>`, so
+  filling in its existing **API Token** setting is all that is needed on that
+  side. `veloserve cache warm` gained `--api-token` and falls back to
+  `VELOSERVE_API_TOKEN`.
+- Fixed `HTTPS` and `REMOTE_ADDR` in the PHP environment: every request used to
+  get `HTTPS=off` and `REMOTE_ADDR=127.0.0.1` regardless of the actual
+  connection. `HTTPS` is now `on` for requests accepted on the HTTPS listener,
+  and `REMOTE_ADDR` / `REMOTE_PORT` carry the real peer address and port
+  (IPv4-mapped IPv6 peers are reported as plain IPv4). This unbreaks WordPress
+  `is_ssl()` behind VeloServe TLS and gives security plugins the real client IP.
+- `SERVER_PORT` now falls back to `443` instead of `80` on HTTPS when the `Host`
+  header carries no explicit port.
+- Page cache keys are now scoped by scheme, so an entry rendered for a plain
+  HTTP request is no longer served to a TLS client (PHP output depends on
+  `HTTPS` now that it is accurate). Existing cache entries miss once after
+  upgrade; prefix-based invalidation still reaches both schemes.
+- Documented that `X-Forwarded-For` / `X-Forwarded-Proto` are deliberately not
+  honoured, since VeloServe has no trusted-proxy configuration.
+- Fixed the page cache dropping every application-set response header on a hit. A
+  cached URL now replays the `Cache-Control`, `X-Frame-Options`,
+  `X-Content-Type-Options`, `ETag` and other headers the origin sent, instead of
+  being security-hardened on a miss and bare on a hit.
+- Cache entries gained a header field, so the on-disk and Redis entry formats
+  changed. Entries written by an earlier build are rejected as a miss and
+  repopulated on the next request; no operator action is needed.
+- `[server] max_body_size` is now enforced. It was validated, documented and written into the generated `veloserve.toml`, but never read: every POST/PUT body on the site path and on `/api/v1/cache/invalidate`, `/api/v1/cache/warm` and `/api/v1/wordpress/register` was buffered whole with no cap. A request over the limit is now answered with **413 Payload Too Large**. A `Content-Length` over the cap is refused before the body is read, and bodies that declare no length (chunked) are cut off at the cap as they stream.
+- Startup now rejects a `max_body_size` that is zero or unparsable (for example `"100 megabytes"`) instead of accepting it, since an unreadable limit would silently become a different one. `100M`, `100MB`, `512K`, `2G` and a plain byte count are all accepted.
+- `max_connections`, `keepalive_timeout` and `request_timeout` are still accepted but not enforced; the docs now say so.
+
+### vephp worker (security)
+
+The `vephp` Unix socket was an unauthenticated "execute this file" service reachable by every local user. On the shared-hosting and cPanel deployments it targets, every tenant is a local user, so this was a cross-tenant privilege escalation. Anyone running `vephp` should upgrade.
+
+- Socket is now created mode **0660** instead of 0666, so only the owner and the socket's group can connect. **Operators must add the user VeloServe runs as to that group.**
+- Added `--docroot <PATH>` (repeatable). `script_path` from a request is now canonicalized and must resolve to a regular `.php` file inside a configured document root; `..` traversal and symlinks pointing out of a root are refused. With no `--docroot` set, `vephp` starts, warns, and refuses every Execute request rather than running whatever path a caller names.
+- Request environment is now allowlisted to CGI/1.1 variables plus `HTTP_*`. Previously every caller-supplied `server_vars` entry was passed through, so `LD_PRELOAD`, `PHPRC` or `PHP_INI_SCAN_DIR` could run the caller's code as the `vephp` user. `HTTP_PROXY` is dropped as well (httpoxy, CVE-2016-5385).
+- Both directions of the socket protocol are now length-prefixed frames (4-byte big-endian length, 8 MiB cap). The previous single 64 KiB read truncated any larger request into a deserialization error and could accept a short read as a complete message.
+- Connections now carry a 30-second read/write timeout, so a caller cannot hold serving threads open indefinitely.
+- php-cgi runs the file named by `SCRIPT_FILENAME` in CGI mode, not its argv path, so vephp now sets `SCRIPT_FILENAME` to the validated script itself; a caller-supplied value can no longer redirect execution outside the document roots.
+
+### Fixed
+
+- `[virtualhost.cache] vary` is now honoured. The key has been parsed since the config module was written and is advertised by `veloserve config init` and `examples/veloserve.toml`, but the cache key was built from host, path and the `x-*` scoping headers only — no request header ever entered it. A vhost configured with `vary = ["Accept-Encoding"]` therefore stored one entry per URL and served it to every client, so whichever encoding was cached first was returned to clients that never negotiated it. Configured headers now form part of the cache key.
 
 ### Notes for operators
 
-- No configuration changes are required, and there is no new key. Any HTTPS listener will begin serving HTTP/2 to clients that request it, where before it silently downgraded every client to HTTP/1.1. There is currently no way to turn h2 off; if you need one, that should be an additive `[ssl]` key rather than a revert.
-- The plaintext listener is unaffected and remains HTTP/1.1 only.
+- A vhost with no `vary` configured keeps exactly the keys it has today; existing cache entries stay readable and no cold start is introduced by upgrading.
+- Values are matched case- and order-insensitively, so `gzip, deflate` and `deflate,gzip` share one entry rather than splitting the cache. Parameters are significant: `gzip;q=0` is a different variant from `gzip`, because it asks the application for a different response.
+- A request that omits a listed header is its own variant, distinct from one that sends the header empty.
+- Each header listed in `vary` multiplies the number of entries a URL can occupy. `Accept-Encoding` is cheap (a handful of values); a high-cardinality header such as `User-Agent` is not, and will dilute the hit rate.
+- `docs/configuration.md` previously documented this setting as `vary_cookies` and `vary_headers`. Neither key has ever existed — the real key is `vary`, and the docs have been corrected.
+
+- `[ssl] protocols` is now applied to the TLS listener. The key has been parsed, defaulted and advertised in the generated config template since the config module was written, but `build_tls_config` called `with_safe_default_protocol_versions()` and never read it. An operator who set `protocols = ["TLSv1.3"]` to satisfy a compliance requirement kept serving TLS 1.2, with nothing in the logs to say so — the worst outcome for a security setting, because it looks applied. The configured versions are now passed to rustls and logged at startup.
+- A value VeloServe cannot serve is now rejected at config load instead of ignored. `protocols = ["TLSv1.1"]` previously parsed cleanly and changed nothing; it now fails startup with an error naming the value. This covers TLS 1.0/1.1 and SSLv2/v3, which rustls does not implement at all, so silently dropping them left the operator believing a legacy version was enabled when no such handshake could ever succeed. An empty list is rejected for the same reason.
+- The default is unchanged (`["TLSv1.2", "TLSv1.3"]`), so a server that did not set the key behaves exactly as before. A server that *did* set it may now be serving a different — and narrower — set of versions than it was yesterday, which is what it asked for.
+- `[ssl] ocsp_stapling` is still parsed and unimplemented; it is documented as such rather than changed here.
+- Defaults are unchanged (`max_connections = 10000`, `keepalive_timeout = 75`), so a server that was within its documented limits behaves as before — it is now held to them. Set `keepalive_timeout = 0` to restore the previous unbounded behaviour.
+- `[server] request_timeout` is still not enforced anywhere; bounding request *handling* is a separate change.
+
+### Documentation
+
+- `docs/configuration.md` documented a `[tls]` section (`enable`, `cert_file`, `key_file`, `min_version`, `alpn`) that does not exist in the config schema. Unknown sections are ignored by the TOML parser, so a config copied from the docs produced no TLS and no warning. Replaced with the real `[ssl]` section.
+
+- `[server] max_connections` and `[server] keepalive_timeout` are now enforced. Both keys have been parsed, validated, printed by `veloserve config show` and documented since the config module was written, but no code ever read them: the accept loops spawned an unbounded task per socket and built each connection with no timer, so hyper had no way to apply a header read timeout. A client could open sockets and dribble one header byte at a time until the process ran out of file descriptors and tasks — on shared hosting, one tenant's attacker taking down every tenant. Connections are now capped by a semaphore shared across the HTTP and HTTPS listeners, and a connection that holds a slot without a request in flight is closed after `keepalive_timeout`.
+- The TLS accept loop performed its handshake inside the spawned task with no bound, so a client could hold a connection slot open by starting a handshake and stalling. The handshake is now subject to the same `keepalive_timeout`.
+
+---
+
+- `[server] request_timeout` is now enforced. The key has been parsed, defaulted to 60, printed by `veloserve config show` and documented since the config module was written, but nothing ever read it, so a request had no upper bound on how long it could run. The clearest way to reach that: `RequestHandler::handle` collects the whole request body before routing, so a client that sends a `Content-Length` and then stops sending pins a connection and its task indefinitely — no PHP and no large file needed, just an unfinished upload. Request handling is now bounded, and a request that exceeds the limit is answered with 504 Gateway Timeout.
+
+### Notes for operators
+
+- The default is unchanged (`request_timeout = 60`), so a server already serving requests inside its documented limit behaves as before — it is now held to it. Set `request_timeout = 0` to restore the previous unbounded behaviour.
+- The bound covers the request body read, cache lookups, filesystem work and PHP execution. It sits above `[php] max_execution_time`, which continues to bound PHP on its own; whichever is smaller is what a slow PHP request hits first.
+- Work already handed to a blocking task or a PHP child process is not cancelled by the timeout — the client gets its 504 and stops waiting, but a PHP request keeps running until `max_execution_time` retires it.
+
+### Fixed
+
+- `[[virtualhost]] error_pages` is now implemented. The key has been documented in `docs/configuration.md` since the config module was written, but nothing outside the config struct ever read it, so a configured 404 or 500 page was silently ignored and every site got the built-in VeloServe body.
+- The documented form, `error_pages = { 404 = "/404.html" }`, could not even be loaded: TOML table keys are strings, so they never deserialized into the `HashMap<u16, String>` the struct declared, and the server exited at startup with `invalid type: string "404", expected u16`. Status-code keys are now parsed, and a key that is not a 4xx or 5xx code is rejected with a message naming it instead of being dropped.
+
+### Notes for operators
+
+- Paths are relative to the virtual host's document root; `..` cannot escape it.
+- Only errors VeloServe generates itself are replaced. A 404 or 500 that came back from a PHP application keeps the application's own response, the way nginx leaves upstream errors alone unless told to intercept them.
+- PHP error pages are not supported — a `.php` page is refused rather than served as source. A page that is missing, is not a regular file, or is larger than 1 MiB is logged and falls back to the built-in body, so a mistyped path cannot turn one error into a worse one.
+- The `Content-Type` follows the error page's own extension. The status code is unchanged.
 
 ---
 

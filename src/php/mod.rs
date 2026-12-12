@@ -54,6 +54,7 @@ use hyper::http::request::Parts;
 use hyper::Request;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -62,6 +63,50 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
+
+/// Metadata about the client connection a request arrived on.
+///
+/// The listener knows the peer address and whether TLS was terminated for the
+/// connection; the CGI environment needs both. This carries them from
+/// `server::handle_request` down to the CGI/SAPI environment builders.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionInfo {
+    /// Peer address of the TCP connection the request arrived on
+    pub remote_addr: SocketAddr,
+
+    /// Whether the connection was accepted by the TLS listener
+    pub is_https: bool,
+}
+
+impl ConnectionInfo {
+    /// Connection metadata for a request accepted on `remote_addr`
+    pub fn new(remote_addr: SocketAddr, is_https: bool) -> Self {
+        Self {
+            remote_addr,
+            is_https,
+        }
+    }
+
+    /// Client IP as PHP should see it in `REMOTE_ADDR`
+    ///
+    /// A dual-stack listener reports IPv4 peers as IPv4-mapped IPv6
+    /// (`::ffff:203.0.113.7`), which PHP code comparing against IPv4
+    /// allowlists does not recognise. Unmap those back to plain IPv4.
+    fn remote_ip(&self) -> String {
+        self.remote_addr.ip().to_canonical().to_string()
+    }
+}
+
+impl Default for ConnectionInfo {
+    /// Loopback over plain HTTP — for callers with no real connection
+    /// (tests and the `execute_simple` path).
+    fn default() -> Self {
+        Self {
+            remote_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            is_https: false,
+        }
+    }
+}
 
 /// PHP worker pool for executing PHP scripts
 pub struct PhpPool {
@@ -180,7 +225,7 @@ impl PhpPool {
                     self.available.store(true, Ordering::SeqCst);
                 } else {
                     warn!(
-                        "vephp socket not found at {}. Start vephp first: vephp -s {}",
+                        "vephp socket not found at {}. Start vephp first: vephp -s {} --docroot <document root>",
                         socket_path, socket_path
                     );
                     self.available.store(false, Ordering::SeqCst);
@@ -235,6 +280,7 @@ impl PhpPool {
     /// * `doc_root` - Document root directory
     /// * `script_name` - URI path to the script (e.g., "/index.php")
     /// * `path_info` - Additional path info (e.g., "/blog/post/123")
+    /// * `conn` - Metadata of the connection the request arrived on
     pub async fn execute_with_path_info(
         &self,
         script_path: &Path,
@@ -242,9 +288,18 @@ impl PhpPool {
         doc_root: &Path,
         script_name: &str,
         path_info: &str,
+        conn: &ConnectionInfo,
     ) -> Result<String> {
-        self.execute_with_body(script_path, req, doc_root, script_name, path_info, &[])
-            .await
+        self.execute_with_body(
+            script_path,
+            req,
+            doc_root,
+            script_name,
+            path_info,
+            &[],
+            conn,
+        )
+        .await
     }
 
     /// Execute a PHP script with full CGI environment and POST body
@@ -256,6 +311,8 @@ impl PhpPool {
     /// * `script_name` - URI path to the script (e.g., "/index.php")
     /// * `path_info` - Additional path info (e.g., "/blog/post/123")
     /// * `body` - Request body (for POST/PUT requests)
+    /// * `conn` - Metadata of the connection the request arrived on
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_body(
         &self,
         script_path: &Path,
@@ -264,6 +321,7 @@ impl PhpPool {
         script_name: &str,
         path_info: &str,
         body: &[u8],
+        conn: &ConnectionInfo,
     ) -> Result<String> {
         if !self.is_available() {
             return Err(anyhow!("PHP support is not available"));
@@ -278,7 +336,15 @@ impl PhpPool {
 
         self.active_workers.fetch_add(1, Ordering::SeqCst);
         let result = self
-            .do_execute_with_body(script_path, req, doc_root, script_name, path_info, body)
+            .do_execute_with_body(
+                script_path,
+                req,
+                doc_root,
+                script_name,
+                path_info,
+                body,
+                conn,
+            )
             .await;
         self.active_workers.fetch_sub(1, Ordering::SeqCst);
 
@@ -294,6 +360,8 @@ impl PhpPool {
     /// * `script_name` - URI path to the script (e.g., "/index.php")
     /// * `path_info` - Additional path info (e.g., "/blog/post/123")
     /// * `body` - Request body (for POST/PUT requests)
+    /// * `conn` - Metadata of the connection the request arrived on
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_cgi(
         &self,
         script_path: &Path,
@@ -302,6 +370,7 @@ impl PhpPool {
         script_name: &str,
         path_info: &str,
         body: &[u8],
+        conn: &ConnectionInfo,
     ) -> Result<String> {
         if !self.is_available() {
             return Err(anyhow!("PHP support is not available"));
@@ -327,6 +396,7 @@ impl PhpPool {
                 script_name,
                 path_info,
                 body,
+                conn,
             )
             .await;
         self.active_workers.fetch_sub(1, Ordering::SeqCst);
@@ -339,10 +409,11 @@ impl PhpPool {
         &self,
         script_path: &Path,
         req: &Request<hyper::body::Incoming>,
+        conn: &ConnectionInfo,
     ) -> Result<String> {
         let script_name = req.uri().path();
         let doc_root = script_path.parent().unwrap_or(Path::new("/"));
-        self.execute_with_path_info(script_path, req, doc_root, script_name, "")
+        self.execute_with_path_info(script_path, req, doc_root, script_name, "", conn)
             .await
     }
 
@@ -369,6 +440,7 @@ impl PhpPool {
     }
 
     /// Internal: Execute PHP with full CGI environment and request body
+    #[allow(clippy::too_many_arguments)]
     async fn do_execute_with_body(
         &self,
         script_path: &Path,
@@ -377,6 +449,7 @@ impl PhpPool {
         script_name: &str,
         path_info: &str,
         body: &[u8],
+        conn: &ConnectionInfo,
     ) -> Result<String> {
         debug!(
             "Executing PHP: {} (script_name={}, path_info={}, body_len={})",
@@ -387,7 +460,7 @@ impl PhpPool {
         );
 
         // Build CGI environment variables (like Nginx + PHP-FPM)
-        let mut env = build_cgi_env(req, script_path, doc_root, script_name, path_info);
+        let mut env = build_cgi_env(req, script_path, doc_root, script_name, path_info, conn);
 
         // Update CONTENT_LENGTH with actual body size (important for POST)
         if !body.is_empty() {
@@ -463,6 +536,7 @@ impl PhpPool {
     }
 
     /// Internal: Execute PHP using request parts
+    #[allow(clippy::too_many_arguments)]
     async fn do_execute_cgi(
         &self,
         script_path: &Path,
@@ -471,6 +545,7 @@ impl PhpPool {
         script_name: &str,
         path_info: &str,
         body: &[u8],
+        conn: &ConnectionInfo,
     ) -> Result<String> {
         debug!(
             "Executing PHP CGI: {} (script_name={}, path_info={}, body_len={})",
@@ -481,8 +556,14 @@ impl PhpPool {
         );
 
         // Build CGI environment variables
-        let mut env =
-            build_cgi_env_from_parts(req_parts, script_path, doc_root, script_name, path_info);
+        let mut env = build_cgi_env_from_parts(
+            req_parts,
+            script_path,
+            doc_root,
+            script_name,
+            path_info,
+            conn,
+        );
 
         // Update CONTENT_LENGTH with actual body size (important for POST)
         if !body.is_empty() {
@@ -582,6 +663,12 @@ impl PhpPool {
 
     /// Configure PHP command with standard settings
     fn configure_php_command(&self, cmd: &mut Command) {
+        // A request future is dropped when `[server] request_timeout` or the
+        // `max_execution_time` guard below fires. Without this the php-cgi
+        // child keeps running after its worker permit is released, so slow
+        // requests could stack up PHP processes without bound.
+        cmd.kill_on_drop(true);
+
         // Memory limit
         cmd.arg("-d")
             .arg(format!("memory_limit={}", self.config.memory_limit));
@@ -652,6 +739,7 @@ impl PhpPool {
     }
 
     /// Execute using embedded PHP SAPI (only when compiled with php-embed)
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_embed(
         &self,
         script_path: &Path,
@@ -660,6 +748,7 @@ impl PhpPool {
         script_name: &str,
         path_info: &str,
         body: &[u8],
+        conn: &ConnectionInfo,
     ) -> Result<PhpResponse> {
         if self.mode != PhpMode::Embed {
             return Err(anyhow!("PHP pool not in embed mode"));
@@ -683,8 +772,14 @@ impl PhpPool {
                 .map_err(|_| anyhow!("Failed to acquire PHP worker permit"))?;
 
             // Build CGI-like environment for $_SERVER
-            let mut server_vars =
-                build_cgi_env_from_parts(req_parts, script_path, doc_root, script_name, path_info);
+            let mut server_vars = build_cgi_env_from_parts(
+                req_parts,
+                script_path,
+                doc_root,
+                script_name,
+                path_info,
+                conn,
+            );
 
             if !body.is_empty() {
                 server_vars.insert("CONTENT_LENGTH".to_string(), body.len().to_string());
@@ -801,6 +896,7 @@ fn build_cgi_env_from_parts(
     doc_root: &Path,
     script_name: &str,
     path_info: &str,
+    conn: &ConnectionInfo,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
 
@@ -854,6 +950,7 @@ fn build_cgi_env_from_parts(
     }
 
     // === Server identification ===
+    let default_port = default_server_port(conn);
     if let Some(host) = parts.headers.get("host") {
         if let Ok(host_str) = host.to_str() {
             let host_parts: Vec<&str> = host_str.split(':').collect();
@@ -863,12 +960,12 @@ fn build_cgi_env_from_parts(
             if host_parts.len() > 1 {
                 env.insert("SERVER_PORT".to_string(), host_parts[1].to_string());
             } else {
-                env.insert("SERVER_PORT".to_string(), "80".to_string());
+                env.insert("SERVER_PORT".to_string(), default_port.to_string());
             }
         }
     } else {
         env.insert("SERVER_NAME".to_string(), "localhost".to_string());
-        env.insert("SERVER_PORT".to_string(), "80".to_string());
+        env.insert("SERVER_PORT".to_string(), default_port.to_string());
     }
 
     // === Content headers ===
@@ -900,11 +997,41 @@ fn build_cgi_env_from_parts(
     // === PHP-specific variables ===
     env.insert("REDIRECT_STATUS".to_string(), "200".to_string());
     env.insert("PHP_SELF".to_string(), script_name.to_string());
-    env.insert("HTTPS".to_string(), "off".to_string());
-    env.insert("REMOTE_ADDR".to_string(), "127.0.0.1".to_string());
-    env.insert("REMOTE_PORT".to_string(), "0".to_string());
+    insert_connection_env(&mut env, conn);
 
     env
+}
+
+/// Port to report in `SERVER_PORT` when the Host header carries no explicit port
+fn default_server_port(conn: &ConnectionInfo) -> u16 {
+    if conn.is_https {
+        443
+    } else {
+        80
+    }
+}
+
+/// Insert the CGI variables that describe the client connection.
+///
+/// `HTTPS` and `REMOTE_ADDR` come from the accepted connection only. Forwarding
+/// headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP`) are
+/// deliberately **not** honoured: VeloServe has no trusted-proxy configuration,
+/// so trusting them would let any client choose its own `REMOTE_ADDR` and
+/// defeat every IP-based rate limit and allowlist behind it. They still reach
+/// PHP as ordinary `HTTP_*` variables, so an application fronted by a proxy it
+/// controls can apply its own trust policy.
+fn insert_connection_env(env: &mut HashMap<String, String>, conn: &ConnectionInfo) {
+    // WordPress `is_ssl()` and friends test for "on"; "off" is the documented
+    // value for a plain connection.
+    env.insert(
+        "HTTPS".to_string(),
+        if conn.is_https { "on" } else { "off" }.to_string(),
+    );
+    env.insert("REMOTE_ADDR".to_string(), conn.remote_ip());
+    env.insert(
+        "REMOTE_PORT".to_string(),
+        conn.remote_addr.port().to_string(),
+    );
 }
 
 /// Build CGI environment variables (like Nginx + PHP-FPM)
@@ -917,6 +1044,7 @@ fn build_cgi_env(
     doc_root: &Path,
     script_name: &str,
     path_info: &str,
+    conn: &ConnectionInfo,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
 
@@ -976,6 +1104,7 @@ fn build_cgi_env(
     // === Server identification ===
 
     // Extract host and port from Host header
+    let default_port = default_server_port(conn);
     if let Some(host) = req.headers().get("host") {
         if let Ok(host_str) = host.to_str() {
             let parts: Vec<&str> = host_str.split(':').collect();
@@ -985,12 +1114,12 @@ fn build_cgi_env(
             if parts.len() > 1 {
                 env.insert("SERVER_PORT".to_string(), parts[1].to_string());
             } else {
-                env.insert("SERVER_PORT".to_string(), "80".to_string());
+                env.insert("SERVER_PORT".to_string(), default_port.to_string());
             }
         }
     } else {
         env.insert("SERVER_NAME".to_string(), "localhost".to_string());
-        env.insert("SERVER_PORT".to_string(), "80".to_string());
+        env.insert("SERVER_PORT".to_string(), default_port.to_string());
     }
 
     // === Content headers ===
@@ -1030,13 +1159,8 @@ fn build_cgi_env(
     // PHP_SELF - same as SCRIPT_NAME for direct requests
     env.insert("PHP_SELF".to_string(), script_name.to_string());
 
-    // HTTPS indicator
-    // TODO: Set this based on actual connection
-    env.insert("HTTPS".to_string(), "off".to_string());
-
-    // Remote address (would be filled in by the server)
-    env.insert("REMOTE_ADDR".to_string(), "127.0.0.1".to_string());
-    env.insert("REMOTE_PORT".to_string(), "0".to_string());
+    // HTTPS indicator and peer address, from the accepted connection
+    insert_connection_env(&mut env, conn);
 
     env
 }
@@ -1045,15 +1169,226 @@ fn build_cgi_env(
 mod tests {
     use super::*;
 
+    /// Regression: dropping a request future (request_timeout) must not leave
+    /// its php-cgi child running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_php_child_is_killed_when_the_request_is_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("php.pid");
+        let fake_php = dir.path().join("php-cgi");
+        std::fs::write(
+            &fake_php,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_php, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.path().join("slow.php");
+        std::fs::write(&script, "<?php sleep(30);").unwrap();
+
+        let config = PhpConfig {
+            binary_path: Some(fake_php.to_string_lossy().into_owned()),
+            max_execution_time: 60,
+            ..PhpConfig::default()
+        };
+        let pool = PhpPool::new(&config);
+
+        // Stand-in for request_timeout: abandon the execution part-way.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            pool.do_execute_simple(&script),
+        )
+        .await;
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("fake php-cgi started")
+            .trim()
+            .parse()
+            .unwrap();
+
+        // Killed means gone, or a zombie awaiting reaping; never still sleeping.
+        let mut alive = true;
+        for _ in 0..50 {
+            match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+                Err(_) => alive = false,
+                Ok(stat) => alive = !stat.contains(") Z "),
+            }
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!alive, "php-cgi child {} outlived its dropped request", pid);
+    }
+
     #[test]
     fn test_find_php_binary() {
         let path = find_php_binary("8.2");
         assert!(!path.as_os_str().is_empty());
     }
 
+    /// Build the CGI environment for a GET request to `host`, as if it had been
+    /// accepted on `conn`.
+    fn cgi_env_for(host: &str, conn: &ConnectionInfo) -> HashMap<String, String> {
+        cgi_env_with_headers(host, conn, &[])
+    }
+
+    fn cgi_env_with_headers(
+        host: &str,
+        conn: &ConnectionInfo,
+        headers: &[(&str, &str)],
+    ) -> HashMap<String, String> {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri("/index.php")
+            .header("host", host);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let (parts, _) = builder.body(()).expect("valid test request").into_parts();
+
+        build_cgi_env_from_parts(
+            &parts,
+            Path::new("/var/www/html/index.php"),
+            Path::new("/var/www/html"),
+            "/index.php",
+            "",
+            conn,
+        )
+    }
+
+    fn peer(addr: &str) -> ConnectionInfo {
+        ConnectionInfo::new(addr.parse().expect("valid socket address"), false)
+    }
+
+    fn tls_peer(addr: &str) -> ConnectionInfo {
+        ConnectionInfo::new(addr.parse().expect("valid socket address"), true)
+    }
+
     #[test]
     fn test_cgi_env_path_info() {
-        // This would require mocking the request
-        // For now, just verify the function signature works
+        let (parts, _) = Request::builder()
+            .method("GET")
+            .uri("/index.php/blog/post/123")
+            .header("host", "example.com")
+            .body(())
+            .expect("valid test request")
+            .into_parts();
+
+        let env = build_cgi_env_from_parts(
+            &parts,
+            Path::new("/var/www/html/index.php"),
+            Path::new("/var/www/html"),
+            "/index.php",
+            "/blog/post/123",
+            &ConnectionInfo::default(),
+        );
+
+        assert_eq!(
+            env.get("PATH_INFO").map(String::as_str),
+            Some("/blog/post/123")
+        );
+        assert_eq!(
+            env.get("PATH_TRANSLATED").map(String::as_str),
+            Some("/var/www/html/blog/post/123")
+        );
+        assert_eq!(
+            env.get("SCRIPT_NAME").map(String::as_str),
+            Some("/index.php")
+        );
+    }
+
+    #[test]
+    fn test_cgi_env_plain_http_reports_real_peer() {
+        let env = cgi_env_for("example.com", &peer("203.0.113.7:54321"));
+
+        assert_eq!(env.get("HTTPS").map(String::as_str), Some("off"));
+        assert_eq!(
+            env.get("REMOTE_ADDR").map(String::as_str),
+            Some("203.0.113.7")
+        );
+        assert_eq!(env.get("REMOTE_PORT").map(String::as_str), Some("54321"));
+        assert_eq!(env.get("SERVER_PORT").map(String::as_str), Some("80"));
+    }
+
+    #[test]
+    fn test_cgi_env_tls_connection_sets_https_on() {
+        let env = cgi_env_for("example.com", &tls_peer("198.51.100.9:44300"));
+
+        assert_eq!(env.get("HTTPS").map(String::as_str), Some("on"));
+        assert_eq!(
+            env.get("REMOTE_ADDR").map(String::as_str),
+            Some("198.51.100.9")
+        );
+        assert_eq!(env.get("REMOTE_PORT").map(String::as_str), Some("44300"));
+        // No port in the Host header, so SERVER_PORT falls back to the scheme default.
+        assert_eq!(env.get("SERVER_PORT").map(String::as_str), Some("443"));
+    }
+
+    #[test]
+    fn test_cgi_env_host_header_port_wins_over_scheme_default() {
+        let env = cgi_env_for("example.com:8443", &tls_peer("198.51.100.9:44300"));
+
+        assert_eq!(
+            env.get("SERVER_NAME").map(String::as_str),
+            Some("example.com")
+        );
+        assert_eq!(env.get("SERVER_PORT").map(String::as_str), Some("8443"));
+    }
+
+    #[test]
+    fn test_cgi_env_unmaps_ipv4_mapped_peer() {
+        // A dual-stack listener reports IPv4 peers in mapped form.
+        let env = cgi_env_for("example.com", &peer("[::ffff:203.0.113.7]:54321"));
+
+        assert_eq!(
+            env.get("REMOTE_ADDR").map(String::as_str),
+            Some("203.0.113.7")
+        );
+    }
+
+    #[test]
+    fn test_cgi_env_keeps_real_ipv6_peer() {
+        let env = cgi_env_for("example.com", &peer("[2001:db8::1]:54321"));
+
+        assert_eq!(
+            env.get("REMOTE_ADDR").map(String::as_str),
+            Some("2001:db8::1")
+        );
+    }
+
+    #[test]
+    fn test_cgi_env_ignores_forwarding_headers() {
+        let env = cgi_env_with_headers(
+            "example.com",
+            &peer("203.0.113.7:54321"),
+            &[
+                ("x-forwarded-for", "10.0.0.1"),
+                ("x-forwarded-proto", "https"),
+                ("x-real-ip", "10.0.0.2"),
+            ],
+        );
+
+        // Untrusted forwarding headers must not decide REMOTE_ADDR or HTTPS...
+        assert_eq!(
+            env.get("REMOTE_ADDR").map(String::as_str),
+            Some("203.0.113.7")
+        );
+        assert_eq!(env.get("HTTPS").map(String::as_str), Some("off"));
+
+        // ...but they still reach PHP as ordinary request headers.
+        assert_eq!(
+            env.get("HTTP_X_FORWARDED_FOR").map(String::as_str),
+            Some("10.0.0.1")
+        );
+        assert_eq!(
+            env.get("HTTP_X_FORWARDED_PROTO").map(String::as_str),
+            Some("https")
+        );
     }
 }

@@ -12,11 +12,14 @@ use parking_lot::Mutex;
 use redis::{Client, Commands, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -24,6 +27,9 @@ use tracing::{debug, info, warn};
 struct CacheEntry {
     data: Vec<u8>,
     content_type: String,
+    /// Response headers replayed verbatim on a hit. The writer is responsible
+    /// for stripping hop-by-hop and per-response headers before storing them.
+    headers: Vec<(String, String)>,
     tags: Vec<String>,
     created_at_epoch_secs: u64,
     ttl: Duration,
@@ -34,6 +40,7 @@ impl CacheEntry {
     fn new(
         data: Vec<u8>,
         content_type: String,
+        headers: Vec<(String, String)>,
         tags: Vec<String>,
         ttl: Duration,
         stale_after: Duration,
@@ -41,6 +48,7 @@ impl CacheEntry {
         Self {
             data,
             content_type,
+            headers,
             tags,
             created_at_epoch_secs: now_epoch_secs(),
             ttl,
@@ -52,6 +60,7 @@ impl CacheEntry {
         Self {
             data: persisted.data,
             content_type: persisted.content_type,
+            headers: persisted.headers,
             tags: persisted.tags,
             created_at_epoch_secs: persisted.created_at_epoch_secs,
             ttl: Duration::from_secs(persisted.ttl_seconds),
@@ -68,6 +77,7 @@ impl CacheEntry {
             created_at_epoch_secs: self.created_at_epoch_secs,
             ttl_seconds: self.ttl.as_secs(),
             stale_after_seconds: self.stale_after.as_secs(),
+            headers: self.headers.clone(),
         }
     }
 
@@ -82,6 +92,16 @@ impl CacheEntry {
     fn is_stale(&self) -> bool {
         self.age_seconds() > self.stale_after.as_secs()
     }
+}
+
+/// A cache hit: the stored body plus everything needed to rebuild the response
+/// the application produced when the entry was written.
+#[derive(Debug, Clone)]
+pub struct CachedResponse {
+    pub data: Vec<u8>,
+    pub content_type: String,
+    /// Extra response headers to replay, already filtered by the writer.
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,7 +144,7 @@ struct CacheStats {
     size_bytes: AtomicU64,
 }
 
-const REDIS_ENTRY_VERSION: u8 = 1;
+const REDIS_ENTRY_VERSION: u8 = 2;
 const REDIS_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
 const REDIS_RETRY_ATTEMPTS: u32 = 2;
 const REDIS_TAG_INDEX_TTL_GRACE_SECS: u64 = 300;
@@ -139,9 +159,15 @@ struct RedisPersistedEntry {
     stale_after_seconds: u64,
     compressed: bool,
     data: Vec<u8>,
+    /// Appended last for the same reason as `PersistedEntry::headers`: a v1
+    /// payload ends after `data` and fails here instead of mis-parsing.
+    headers: Vec<(String, String)>,
 }
 
-trait PersistentCacheLayer: Send + Sync {
+/// L2 layers are synchronous by design (`std::fs` on disk, the blocking redis
+/// client over the network), so every call must be handed to the blocking pool
+/// via [`run_l2`]. `'static` is what lets the layer be moved into that task.
+trait PersistentCacheLayer: Send + Sync + 'static {
     fn get(&self, key: &str) -> Option<CacheEntry>;
     fn set(&self, key: &str, entry: &CacheEntry) -> std::io::Result<()>;
     fn remove(&self, key: &str) -> std::io::Result<()>;
@@ -160,11 +186,22 @@ struct PersistedEntry {
     created_at_epoch_secs: u64,
     ttl_seconds: u64,
     stale_after_seconds: u64,
+    /// Appended last on purpose: bincode is positional, so an entry written by
+    /// an older build runs out of bytes here and is rejected as a miss rather
+    /// than being mis-parsed into a different field.
+    headers: Vec<(String, String)>,
 }
+
+/// Number of independent locks guarding the disk cache directory.
+///
+/// A single process-wide mutex serialized every L2 operation regardless of core
+/// count. Sharding by key keeps same-key reads and writes mutually exclusive
+/// while letting unrelated keys proceed in parallel.
+const DISK_CACHE_LOCK_SHARDS: usize = 32;
 
 struct DiskCacheLayer {
     root: PathBuf,
-    io_lock: Mutex<()>,
+    io_locks: Vec<Mutex<()>>,
 }
 
 impl DiskCacheLayer {
@@ -173,8 +210,28 @@ impl DiskCacheLayer {
         fs::create_dir_all(&root)?;
         Ok(Self {
             root,
-            io_lock: Mutex::new(()),
+            io_locks: (0..DISK_CACHE_LOCK_SHARDS)
+                .map(|_| Mutex::new(()))
+                .collect(),
         })
+    }
+
+    fn shard_index(&self, key: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        (hasher.finish() % self.io_locks.len() as u64) as usize
+    }
+
+    /// Lock guarding a single key. Per-key operations take exactly one shard and
+    /// never nest, so there is no lock order to violate.
+    fn lock_key(&self, key: &str) -> parking_lot::MutexGuard<'_, ()> {
+        self.io_locks[self.shard_index(key)].lock()
+    }
+
+    /// Lock the whole directory for a scan-and-delete pass. Always acquired in
+    /// shard order, which is the only place more than one shard is held.
+    fn lock_all(&self) -> Vec<parking_lot::MutexGuard<'_, ()>> {
+        self.io_locks.iter().map(|lock| lock.lock()).collect()
     }
 
     fn key_path(&self, key: &str) -> PathBuf {
@@ -208,14 +265,14 @@ impl DiskCacheLayer {
 
 impl PersistentCacheLayer for DiskCacheLayer {
     fn get(&self, key: &str) -> Option<CacheEntry> {
-        let _guard = self.io_lock.lock();
+        let _guard = self.lock_key(key);
         let path = self.key_path(key);
         let persisted = self.read_entry(&path)?;
         Some(CacheEntry::from_persisted(persisted))
     }
 
     fn set(&self, key: &str, entry: &CacheEntry) -> std::io::Result<()> {
-        let _guard = self.io_lock.lock();
+        let _guard = self.lock_key(key);
         let path = self.key_path(key);
         let mut persisted = entry.to_persisted();
         persisted.key = key.to_string();
@@ -223,7 +280,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn remove(&self, key: &str) -> std::io::Result<()> {
-        let _guard = self.io_lock.lock();
+        let _guard = self.lock_key(key);
         let path = self.key_path(key);
         if path.exists() {
             fs::remove_file(path)?;
@@ -232,7 +289,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn purge_by_tag(&self, tag: &str) -> std::io::Result<usize> {
-        let _guard = self.io_lock.lock();
+        let _guards = self.lock_all();
         let mut removed = 0;
         for path in self.entry_paths()? {
             if let Some(entry) = self.read_entry(&path) {
@@ -246,7 +303,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn purge_by_prefix(&self, prefix: &str) -> std::io::Result<usize> {
-        let _guard = self.io_lock.lock();
+        let _guards = self.lock_all();
         let mut removed = 0;
         for path in self.entry_paths()? {
             if let Some(entry) = self.read_entry(&path) {
@@ -260,7 +317,7 @@ impl PersistentCacheLayer for DiskCacheLayer {
     }
 
     fn purge_all(&self) -> std::io::Result<usize> {
-        let _guard = self.io_lock.lock();
+        let _guards = self.lock_all();
         let mut removed = 0;
         for path in self.entry_paths()? {
             fs::remove_file(path)?;
@@ -366,6 +423,7 @@ impl RedisCacheLayer {
             stale_after_seconds: entry.stale_after.as_secs(),
             compressed,
             data,
+            headers: entry.headers.clone(),
         };
 
         bincode::serialize(&persisted)
@@ -390,6 +448,7 @@ impl RedisCacheLayer {
         Some(CacheEntry {
             data,
             content_type: persisted.content_type,
+            headers: persisted.headers,
             tags: persisted.tags,
             created_at_epoch_secs: persisted.created_at_epoch_secs,
             ttl: Duration::from_secs(persisted.ttl_seconds),
@@ -496,6 +555,35 @@ impl PersistentCacheLayer for RedisCacheLayer {
     }
 }
 
+/// Outcome of a single L2 lookup, resolved entirely on the blocking pool so an
+/// expired or stale entry is evicted without a second round trip.
+enum L2Lookup {
+    Hit(CacheEntry),
+    Expired,
+    Stale,
+    Miss,
+}
+
+/// Run one L2 cache operation on tokio's blocking pool.
+///
+/// Both layers do synchronous I/O, so calling them straight from a request
+/// future parks a runtime worker for the whole operation. Returns `None` when
+/// the blocking task itself could not be completed.
+async fn run_l2<T, F>(layer: &Arc<dyn PersistentCacheLayer>, op: F) -> Option<T>
+where
+    F: FnOnce(&dyn PersistentCacheLayer) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let layer = Arc::clone(layer);
+    match tokio::task::spawn_blocking(move || op(layer.as_ref())).await {
+        Ok(value) => Some(value),
+        Err(err) => {
+            warn!("L2 cache operation did not complete: {}", err);
+            None
+        }
+    }
+}
+
 /// Cache manager
 pub struct CacheManager {
     l1_cache: DashMap<String, CacheEntry>,
@@ -504,47 +592,59 @@ pub struct CacheManager {
     config: CacheConfig,
     stats: CacheStats,
     max_memory: u64,
-    l2_cache: Option<Box<dyn PersistentCacheLayer>>,
+    l2_cache: Option<Arc<dyn PersistentCacheLayer>>,
 }
 
 impl CacheManager {
     /// Create a new cache manager
     pub fn new(config: &CacheConfig) -> Self {
-        let max_memory = parse_size(&config.memory_limit);
-        let max_entries = NonZeroUsize::new(10_000).expect("non-zero LRU size");
+        let l2_cache = Self::build_l2_layer(config);
+        Self::with_l2_layer(config, l2_cache)
+    }
 
-        let l2_cache = if config.l2_enabled {
-            match config.storage {
-                CacheStorage::Redis => {
-                    if let Some(redis_url) = config.redis_url.as_deref() {
-                        match RedisCacheLayer::new(redis_url) {
-                            Ok(layer) => Some(Box::new(layer) as Box<dyn PersistentCacheLayer>),
-                            Err(err) => {
-                                warn!("Failed to initialize Redis cache layer: {}", err);
-                                None
-                            }
-                        }
-                    } else {
-                        warn!("Redis cache storage selected but cache.redis_url is not set; disabling L2");
+    fn build_l2_layer(config: &CacheConfig) -> Option<Arc<dyn PersistentCacheLayer>> {
+        if !config.l2_enabled {
+            return None;
+        }
+
+        match config.storage {
+            CacheStorage::Redis => {
+                let Some(redis_url) = config.redis_url.as_deref() else {
+                    warn!(
+                        "Redis cache storage selected but cache.redis_url is not set; disabling L2"
+                    );
+                    return None;
+                };
+
+                match RedisCacheLayer::new(redis_url) {
+                    Ok(layer) => Some(Arc::new(layer) as Arc<dyn PersistentCacheLayer>),
+                    Err(err) => {
+                        warn!("Failed to initialize Redis cache layer: {}", err);
                         None
                     }
                 }
-                CacheStorage::Memory | CacheStorage::Disk => {
-                    match DiskCacheLayer::new(&config.disk_path) {
-                        Ok(layer) => Some(Box::new(layer) as Box<dyn PersistentCacheLayer>),
-                        Err(err) => {
-                            warn!(
-                                "Failed to initialize L2 disk cache at {}: {}",
-                                config.disk_path, err
-                            );
-                            None
-                        }
+            }
+            CacheStorage::Memory | CacheStorage::Disk => {
+                match DiskCacheLayer::new(&config.disk_path) {
+                    Ok(layer) => Some(Arc::new(layer) as Arc<dyn PersistentCacheLayer>),
+                    Err(err) => {
+                        warn!(
+                            "Failed to initialize L2 disk cache at {}: {}",
+                            config.disk_path, err
+                        );
+                        None
                     }
                 }
             }
-        } else {
-            None
-        };
+        }
+    }
+
+    fn with_l2_layer(
+        config: &CacheConfig,
+        l2_cache: Option<Arc<dyn PersistentCacheLayer>>,
+    ) -> Self {
+        let max_memory = parse_size(&config.memory_limit);
+        let max_entries = NonZeroUsize::new(10_000).expect("non-zero LRU size");
 
         info!(
             "Initializing cache: l1_enabled={}, l2_enabled={}, storage={:?}, max_memory={}",
@@ -567,11 +667,12 @@ impl CacheManager {
 
     /// Get an entry from cache
     pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
-        self.get_with_metadata(key).await.map(|(data, _)| data)
+        self.get_with_metadata(key).await.map(|hit| hit.data)
     }
 
-    /// Get an entry and its content-type from cache
-    pub async fn get_with_metadata(&self, key: &str) -> Option<(Vec<u8>, String)> {
+    /// Get an entry together with the response metadata needed to rebuild the
+    /// reply the application originally produced.
+    pub async fn get_with_metadata(&self, key: &str) -> Option<CachedResponse> {
         if !self.config.enable {
             return None;
         }
@@ -596,7 +697,11 @@ impl CacheManager {
                     }
                     self.stats.l1.hits.fetch_add(1, Ordering::Relaxed);
                     debug!("L1 cache hit: {}", key);
-                    return Some((entry.data.clone(), entry.content_type.clone()));
+                    return Some(CachedResponse {
+                        data: entry.data.clone(),
+                        content_type: entry.content_type.clone(),
+                        headers: entry.headers.clone(),
+                    });
                 }
             } else {
                 self.stats.l1.misses.fetch_add(1, Ordering::Relaxed);
@@ -605,45 +710,74 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            if let Some(entry) = l2.get(&key) {
-                self.record_l2_op(started, true);
-                if entry.is_expired() {
-                    let _ = l2.remove(&key);
+            let lookup_key = key.clone();
+            // Lookup and the eviction it may imply run as one blocking task, so
+            // an expired entry costs one hop off the runtime rather than two.
+            let lookup = run_l2(l2, move |layer| match layer.get(&lookup_key) {
+                Some(entry) if entry.is_expired() => {
+                    let _ = layer.remove(&lookup_key);
+                    L2Lookup::Expired
+                }
+                Some(entry) if entry.is_stale() => {
+                    let _ = layer.remove(&lookup_key);
+                    L2Lookup::Stale
+                }
+                Some(entry) => L2Lookup::Hit(entry),
+                None => L2Lookup::Miss,
+            })
+            .await;
+
+            match lookup {
+                Some(L2Lookup::Hit(entry)) => {
+                    self.record_l2_op(started, true);
+                    self.stats.l2.hits.fetch_add(1, Ordering::Relaxed);
+                    debug!("L2 cache hit: {}", key);
+
+                    if self.config.l1_enabled {
+                        self.write_l1(&key, entry.clone()).await;
+                    }
+
+                    return Some(CachedResponse {
+                        data: entry.data,
+                        content_type: entry.content_type,
+                        headers: entry.headers,
+                    });
+                }
+                Some(L2Lookup::Expired) => {
+                    self.record_l2_op(started, true);
                     self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-
-                if entry.is_stale() {
-                    let _ = l2.remove(&key);
+                Some(L2Lookup::Stale) => {
+                    self.record_l2_op(started, true);
                     self.stats.l2.stale.fetch_add(1, Ordering::Relaxed);
                     self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-
-                self.stats.l2.hits.fetch_add(1, Ordering::Relaxed);
-                debug!("L2 cache hit: {}", key);
-
-                if self.config.l1_enabled {
-                    self.write_l1(&key, entry.clone()).await;
+                Some(L2Lookup::Miss) => {
+                    self.record_l2_op(started, true);
+                    self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
                 }
-
-                return Some((entry.data, entry.content_type));
+                None => {
+                    self.record_l2_op(started, false);
+                    self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            self.record_l2_op(started, true);
-            self.stats.l2.misses.fetch_add(1, Ordering::Relaxed);
         }
 
         None
     }
 
-    /// Store an entry in cache using default layer policy.
+    /// Store an entry in cache using default layer policy, replaying no extra
+    /// headers on a hit.
     pub async fn set(&self, key: &str, data: Vec<u8>, content_type: &str, tags: Vec<String>) {
         if !self.config.enable {
             return;
         }
 
         let ttl = Duration::from_secs(self.config.default_ttl);
-        self.set_with_ttl(key, data, content_type, tags, ttl).await;
+        self.set_with_ttl(key, data, content_type, Vec::new(), tags, ttl)
+            .await;
     }
 
     /// Store an entry with custom ttl and default stale policy.
@@ -652,19 +786,31 @@ impl CacheManager {
         key: &str,
         data: Vec<u8>,
         content_type: &str,
+        headers: Vec<(String, String)>,
         tags: Vec<String>,
         ttl: Duration,
     ) {
-        self.set_with_lifetime(key, data, content_type, tags, CacheLifetime::from_ttl(ttl))
-            .await;
+        self.set_with_lifetime(
+            key,
+            data,
+            content_type,
+            headers,
+            tags,
+            CacheLifetime::from_ttl(ttl),
+        )
+        .await;
     }
 
     /// Store an entry with explicit ttl/stale policy.
+    ///
+    /// `headers` are replayed verbatim on every hit, so the caller must have
+    /// already stripped hop-by-hop and per-response headers from them.
     pub async fn set_with_lifetime(
         &self,
         key: &str,
         data: Vec<u8>,
         content_type: &str,
+        headers: Vec<(String, String)>,
         tags: Vec<String>,
         lifetime: CacheLifetime,
     ) {
@@ -676,10 +822,17 @@ impl CacheManager {
         let entry = CacheEntry::new(
             data,
             content_type.to_string(),
+            headers,
             tags.clone(),
             lifetime.ttl,
             lifetime.stale_after,
         );
+
+        // Captured before `entry` is handed to the blocking pool below, so the
+        // L2 write does not need a second copy of the body just to log its size.
+        let entry_len = entry.data.len();
+        let entry_ttl = entry.ttl;
+        let entry_stale_after = entry.stale_after;
 
         if self.config.l1_enabled {
             self.write_l1(&key, entry.clone()).await;
@@ -687,22 +840,27 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            if let Err(err) = l2.set(&key, &entry) {
-                self.record_l2_op(started, false);
-                warn!("Failed to write L2 cache key {}: {}", key, err);
-            } else {
-                self.record_l2_op(started, true);
-                self.stats.l2.writes.fetch_add(1, Ordering::Relaxed);
+            let write_key = key.clone();
+            match run_l2(l2, move |layer| layer.set(&write_key, &entry)).await {
+                Some(Ok(())) => {
+                    self.record_l2_op(started, true);
+                    self.stats.l2.writes.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Err(err)) => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to write L2 cache key {}: {}", key, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to write L2 cache key {}: blocking task failed", key);
+                }
             }
         }
 
         self.index_tags(&key, &tags);
         debug!(
             "Cache set: {} ({} bytes, ttl={:?}, stale_after={:?})",
-            key,
-            entry.data.len(),
-            entry.ttl,
-            entry.stale_after
+            key, entry_len, entry_ttl, entry_stale_after
         );
     }
 
@@ -721,15 +879,31 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            let existed_in_l2 = l2.get(&key).is_some();
-            if let Err(err) = l2.remove(&key) {
-                self.record_l2_op(started, false);
-                warn!("Failed to remove L2 cache key {}: {}", key, err);
-            } else if existed_in_l2 {
-                self.record_l2_op(started, true);
-                affected += 1;
-            } else {
-                self.record_l2_op(started, true);
+            let remove_key = key.clone();
+            let outcome = run_l2(l2, move |layer| {
+                let existed = layer.get(&remove_key).is_some();
+                (existed, layer.remove(&remove_key))
+            })
+            .await;
+
+            match outcome {
+                Some((existed_in_l2, Ok(()))) => {
+                    self.record_l2_op(started, true);
+                    if existed_in_l2 {
+                        affected += 1;
+                    }
+                }
+                Some((_, Err(err))) => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to remove L2 cache key {}: {}", key, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!(
+                        "Failed to remove L2 cache key {}: blocking task failed",
+                        key
+                    );
+                }
             }
         }
 
@@ -756,14 +930,19 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            match l2.purge_by_tag(tag) {
-                Ok(removed) => {
+            let purge_tag = tag.to_string();
+            match run_l2(l2, move |layer| layer.purge_by_tag(&purge_tag)).await {
+                Some(Ok(removed)) => {
                     self.record_l2_op(started, true);
                     affected += removed;
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     self.record_l2_op(started, false);
                     warn!("Failed to purge L2 tag {}: {}", tag, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to purge L2 tag {}: blocking task failed", tag);
                 }
             }
         }
@@ -795,14 +974,22 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            match l2.purge_by_prefix(&prefix) {
-                Ok(removed) => {
+            let purge_prefix = prefix.clone();
+            match run_l2(l2, move |layer| layer.purge_by_prefix(&purge_prefix)).await {
+                Some(Ok(removed)) => {
                     self.record_l2_op(started, true);
                     affected += removed;
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     self.record_l2_op(started, false);
                     warn!("Failed to purge L2 key prefix {}: {}", prefix, err);
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!(
+                        "Failed to purge L2 key prefix {}: blocking task failed",
+                        prefix
+                    );
                 }
             }
         }
@@ -827,8 +1014,8 @@ impl CacheManager {
 
         if let Some(l2) = &self.l2_cache {
             let started = Instant::now();
-            match l2.purge_all() {
-                Ok(removed) => {
+            match run_l2(l2, |layer| layer.purge_all()).await {
+                Some(Ok(removed)) => {
                     self.record_l2_op(started, true);
                     if removed > 0 {
                         self.stats
@@ -837,9 +1024,13 @@ impl CacheManager {
                             .fetch_add(removed as u64, Ordering::Relaxed);
                     }
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     self.record_l2_op(started, false);
                     warn!("Failed to purge all L2 entries: {}", err)
+                }
+                None => {
+                    self.record_l2_op(started, false);
+                    warn!("Failed to purge all L2 entries: blocking task failed")
                 }
             }
         }
@@ -1027,21 +1218,96 @@ pub fn build_page_cache_key(host: &str, path_and_query: &str) -> String {
 }
 
 /// Build scoped cache key that avoids collisions across app/site/store/variant dimensions.
+///
+/// `is_https` scopes the key by scheme. PHP output depends on it — WordPress
+/// builds `http://` or `https://` URLs from `$_SERVER['HTTPS']` — so an entry
+/// rendered for a plain-HTTP request must not be served to a TLS client.
+/// The scheme is appended after the `page:<host>:<path>` prefix that
+/// `purge_by_prefix` matches on, so invalidation still reaches both schemes.
 pub fn build_page_cache_key_scoped(
     host: &str,
     site: Option<&str>,
     store: Option<&str>,
     variant: Option<&str>,
     path_and_query: &str,
+    is_https: bool,
 ) -> String {
     let base = build_page_cache_key(host, path_and_query);
     let site = normalize_cache_key_part(site.unwrap_or(host));
     let store = normalize_cache_key_part(store.unwrap_or("default"));
     let variant = normalize_cache_key_part(variant.unwrap_or("default"));
+    let scheme = if is_https { "https" } else { "http" };
     normalize_cache_key(&format!(
-        "{}:site:{}:store:{}:variant:{}",
-        base, site, store, variant
+        "{}:site:{}:store:{}:variant:{}:scheme:{}",
+        base, site, store, variant, scheme
     ))
+}
+
+/// Normalize a single request header value for use in the vary dimension of a cache key.
+///
+/// Lowercases and trims the value, then sorts its comma-separated tokens, so that
+/// `gzip, deflate` and `deflate,gzip` map to one cache entry instead of two.
+/// Token parameters such as `;q=0` are kept, because they change what the
+/// application returns and must therefore stay separate variants.
+pub fn normalize_vary_value(raw: &str) -> String {
+    let mut tokens: Vec<String> = raw
+        .split(',')
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens.join(",")
+}
+
+/// Append the vary dimension to a scoped page cache key.
+///
+/// `values` pairs each header name from the vhost's `[virtualhost.cache] vary`
+/// list with the value that header had on the request, or `None` when it was
+/// absent. Absent and present-but-empty are kept distinct so a client that sends
+/// no `Accept-Encoding` never receives a response negotiated for one that did.
+///
+/// Returns `scoped_key` unchanged when no vary headers are configured, so vhosts
+/// without the setting keep the keys they already have on disk. It is taken by
+/// value so that case costs a move rather than a copy on every cacheable request.
+pub fn build_page_cache_key_with_vary(
+    scoped_key: String,
+    values: &[(String, Option<String>)],
+) -> String {
+    if values.is_empty() {
+        return scoped_key;
+    }
+
+    let mut parts: Vec<String> = values
+        .iter()
+        .map(|(name, value)| match value {
+            Some(value) => format!(
+                "{}={}",
+                name.to_ascii_lowercase(),
+                normalize_vary_value(value)
+            ),
+            None => format!("{}!", name.to_ascii_lowercase()),
+        })
+        .collect();
+    parts.sort();
+    parts.dedup();
+
+    // Hashed rather than inlined: header values are unbounded, and the L2 disk
+    // layer hex-expands the key into a filename. Truncating instead would merge
+    // distinct variants into one entry.
+    //
+    // SHA-256 rather than `DefaultHasher`: these keys outlive the process on
+    // disk and in Redis, and std makes no promise that `DefaultHasher` output
+    // stays the same across Rust releases. A collision-resistant hash also
+    // keeps a client from crafting a header value whose key lands on another
+    // variant's entry.
+    let digest = ring::digest::digest(&ring::digest::SHA256, parts.join("\u{1f}").as_bytes());
+    let hex: String = digest.as_ref()[..16]
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect();
+
+    format!("{}:vary:{}", scoped_key, hex)
 }
 
 fn normalize_cache_key_part(raw: &str) -> String {
@@ -1153,10 +1419,122 @@ mod tests {
                 Some("site-a"),
                 Some("store-en"),
                 Some("mobile"),
-                "/catalog/a.html"
+                "/catalog/a.html",
+                false
             ),
-            "page:example.com:/catalog/a.html:site:site-a:store:store-en:variant:mobile"
+            "page:example.com:/catalog/a.html:site:site-a:store:store-en:variant:mobile:scheme:http"
         );
+    }
+
+    #[test]
+    fn test_build_page_cache_key_scoped_separates_schemes() {
+        let plain = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        let tls = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", true);
+
+        assert_ne!(plain, tls);
+        // Both stay under the prefix `purge_by_prefix` matches on, so a purge of
+        // the page reaches the HTTP and HTTPS renderings alike.
+        let prefix = build_page_cache_key("example.com", "/a.html");
+        assert!(plain.starts_with(&prefix));
+        assert!(tls.starts_with(&prefix));
+    }
+
+    #[test]
+    fn test_normalize_vary_value_sorts_and_folds_case() {
+        assert_eq!(normalize_vary_value("gzip, deflate"), "deflate,gzip");
+        assert_eq!(normalize_vary_value(" DEFLATE ,gzip "), "deflate,gzip");
+        assert_eq!(normalize_vary_value("gzip,,gzip"), "gzip");
+        assert_eq!(normalize_vary_value(""), "");
+    }
+
+    #[test]
+    fn test_normalize_vary_value_keeps_parameters() {
+        // `gzip;q=0` means "do not send gzip"; it is a different variant from `gzip`.
+        assert_ne!(
+            normalize_vary_value("br, gzip;q=0"),
+            normalize_vary_value("br, gzip")
+        );
+    }
+
+    #[test]
+    fn test_build_page_cache_key_with_vary_is_identity_when_unconfigured() {
+        let scoped = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        assert_eq!(build_page_cache_key_with_vary(scoped.clone(), &[]), scoped);
+    }
+
+    #[test]
+    fn test_build_page_cache_key_with_vary_separates_values() {
+        let scoped = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        let gzip = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), Some("gzip".to_string()))],
+        );
+        let br = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), Some("br".to_string()))],
+        );
+        let absent = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), None)],
+        );
+        let empty = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[("Accept-Encoding".to_string(), Some(String::new()))],
+        );
+
+        assert_ne!(gzip, br);
+        assert_ne!(gzip, absent);
+        assert_ne!(
+            absent, empty,
+            "absent and empty must stay distinct variants"
+        );
+        for key in [&gzip, &br, &absent, &empty] {
+            assert!(
+                key.starts_with(&format!("{}:", scoped)),
+                "vary keys must extend the scoped key so prefix purge still matches: {}",
+                key
+            );
+        }
+    }
+
+    /// The vary suffix is persisted in L2 and Redis keys, so it must not
+    /// change between builds or toolchains.
+    #[test]
+    fn test_build_page_cache_key_with_vary_is_stable_across_builds() {
+        assert_eq!(
+            build_page_cache_key_with_vary(
+                "page:example.com:/a.html".to_string(),
+                &[("Accept-Encoding".to_string(), Some("gzip".to_string()))],
+            ),
+            // First 16 bytes of SHA-256("accept-encoding=gzip").
+            "page:example.com:/a.html:vary:70e5a92db46cd35748cd502e3d00e05f"
+        );
+    }
+
+    #[test]
+    fn test_build_page_cache_key_with_vary_is_order_independent() {
+        let scoped = build_page_cache_key_scoped("example.com", None, None, None, "/a.html", false);
+        let one = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[
+                (
+                    "Accept-Encoding".to_string(),
+                    Some("gzip, deflate".to_string()),
+                ),
+                ("Accept-Language".to_string(), Some("en".to_string())),
+            ],
+        );
+        let two = build_page_cache_key_with_vary(
+            scoped.clone(),
+            &[
+                ("accept-language".to_string(), Some("EN".to_string())),
+                (
+                    "accept-encoding".to_string(),
+                    Some("deflate,gzip".to_string()),
+                ),
+            ],
+        );
+        assert_eq!(one, two);
     }
 
     #[test]
@@ -1164,6 +1542,7 @@ mod tests {
         let entry = CacheEntry::new(
             vec![b'x'; 4096],
             "text/html".to_string(),
+            vec![("x-frame-options".to_string(), "SAMEORIGIN".to_string())],
             vec!["domain:example.test".to_string()],
             Duration::from_secs(300),
             Duration::from_secs(120),
@@ -1174,6 +1553,7 @@ mod tests {
 
         assert_eq!(decoded.data, entry.data);
         assert_eq!(decoded.content_type, entry.content_type);
+        assert_eq!(decoded.headers, entry.headers);
         assert_eq!(decoded.tags, entry.tags);
         assert_eq!(decoded.ttl, entry.ttl);
         assert_eq!(decoded.stale_after, entry.stale_after);
@@ -1240,6 +1620,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_headers_survive_both_cache_layers() {
+        let dir = tempdir().unwrap();
+        let mut config = CacheConfig::default();
+        config.disk_path = dir.path().to_string_lossy().to_string();
+        config.l1_enabled = true;
+        config.l2_enabled = true;
+
+        let headers = vec![
+            ("x-frame-options".to_string(), "SAMEORIGIN".to_string()),
+            ("cache-control".to_string(), "max-age=600".to_string()),
+        ];
+
+        let writer = CacheManager::new(&config);
+        writer
+            .set_with_ttl(
+                "page:example.com:/headers",
+                b"body".to_vec(),
+                "text/html",
+                headers.clone(),
+                vec![],
+                Duration::from_secs(300),
+            )
+            .await;
+
+        // L1, from the same process that wrote it.
+        let l1 = writer
+            .get_with_metadata("page:example.com:/headers")
+            .await
+            .expect("l1 hit");
+        assert_eq!(l1.headers, headers);
+        assert_eq!(l1.content_type, "text/html");
+
+        // L2, through a bincode round-trip on disk.
+        let reader = CacheManager::new(&config);
+        let l2 = reader
+            .get_with_metadata("page:example.com:/headers")
+            .await
+            .expect("l2 hit");
+        assert_eq!(l2.headers, headers);
+        assert_eq!(l2.data, b"body".to_vec());
+    }
+
+    #[tokio::test]
     async fn test_stale_entry_is_not_served() {
         let dir = tempdir().unwrap();
         let mut config = CacheConfig::default();
@@ -1253,6 +1676,7 @@ mod tests {
                 "page:example.com:/stale",
                 b"stale".to_vec(),
                 "text/html",
+                vec![],
                 vec![],
                 CacheLifetime::new(Duration::from_secs(10), Duration::from_secs(1)),
             )
@@ -1413,5 +1837,151 @@ mod tests {
         assert!(cache.get("page:example.com:/").await.is_none());
         assert!(cache.get("page:example.com:/shop").await.is_none());
         assert_eq!(cache.get("page:other.com:/").await, Some(b"other".to_vec()));
+    }
+
+    /// L2 layer that records which thread each operation ran on.
+    #[derive(Default)]
+    struct ThreadRecordingLayer {
+        threads: Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl ThreadRecordingLayer {
+        fn record(&self) {
+            self.threads.lock().push(std::thread::current().id());
+        }
+
+        fn recorded(&self) -> Vec<std::thread::ThreadId> {
+            self.threads.lock().clone()
+        }
+    }
+
+    impl PersistentCacheLayer for ThreadRecordingLayer {
+        fn get(&self, _key: &str) -> Option<CacheEntry> {
+            self.record();
+            None
+        }
+
+        fn set(&self, _key: &str, _entry: &CacheEntry) -> std::io::Result<()> {
+            self.record();
+            Ok(())
+        }
+
+        fn remove(&self, _key: &str) -> std::io::Result<()> {
+            self.record();
+            Ok(())
+        }
+
+        fn purge_by_tag(&self, _tag: &str) -> std::io::Result<usize> {
+            self.record();
+            Ok(0)
+        }
+
+        fn purge_by_prefix(&self, _prefix: &str) -> std::io::Result<usize> {
+            self.record();
+            Ok(0)
+        }
+
+        fn purge_all(&self) -> std::io::Result<usize> {
+            self.record();
+            Ok(0)
+        }
+    }
+
+    /// The L2 layers are synchronous, so they must never execute on the thread
+    /// driving the async runtime. A `current_thread` runtime makes that precise:
+    /// there is exactly one runtime thread to compare against.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_l2_operations_never_run_on_the_runtime_thread() {
+        let layer = Arc::new(ThreadRecordingLayer::default());
+        let config = CacheConfig {
+            l1_enabled: false,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
+
+        let cache = CacheManager::with_l2_layer(
+            &config,
+            Some(Arc::clone(&layer) as Arc<dyn PersistentCacheLayer>),
+        );
+
+        cache
+            .set(
+                "page:example.com:/off-thread",
+                b"body".to_vec(),
+                "text/html",
+                vec![],
+            )
+            .await;
+        cache.get("page:example.com:/off-thread").await;
+        cache.remove("page:example.com:/off-thread").await;
+        cache.purge_by_tag("domain:example.com").await;
+        cache.purge_by_prefix("page:example.com:").await;
+        cache.purge_all().await;
+
+        let runtime_thread = std::thread::current().id();
+        let recorded = layer.recorded();
+
+        assert!(
+            recorded.len() >= 6,
+            "expected every L2 operation to reach the layer, saw {}",
+            recorded.len()
+        );
+        assert!(
+            recorded.iter().all(|thread| *thread != runtime_thread),
+            "an L2 operation ran on the runtime thread"
+        );
+    }
+
+    #[test]
+    fn test_disk_cache_locks_are_sharded_by_key() {
+        let dir = tempdir().unwrap();
+        let layer = DiskCacheLayer::new(dir.path()).unwrap();
+
+        assert_eq!(layer.io_locks.len(), DISK_CACHE_LOCK_SHARDS);
+
+        let shards: std::collections::HashSet<usize> = (0..256)
+            .map(|i| layer.shard_index(&format!("page:example.com:/{}", i)))
+            .collect();
+
+        assert!(
+            shards.len() > 1,
+            "all keys landed on one shard, which serializes L2 the way a single lock did"
+        );
+
+        // Same key must always take the same lock, or same-key reads and writes
+        // stop being mutually exclusive.
+        assert_eq!(
+            layer.shard_index("page:example.com:/stable"),
+            layer.shard_index("page:example.com:/stable")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_l2_writes_and_reads_stay_correct() {
+        let dir = tempdir().unwrap();
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: false,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
+
+        let cache = Arc::new(CacheManager::new(&config));
+        let mut handles = Vec::new();
+
+        for i in 0..32 {
+            let cache = Arc::clone(&cache);
+            handles.push(tokio::spawn(async move {
+                let key = format!("page:example.com:/concurrent/{}", i);
+                let body = format!("body-{}", i).into_bytes();
+                cache.set(&key, body.clone(), "text/html", vec![]).await;
+                (key, body)
+            }));
+        }
+
+        for handle in handles {
+            let (key, body) = handle.await.unwrap();
+            assert_eq!(cache.get(&key).await, Some(body));
+        }
     }
 }
