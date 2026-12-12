@@ -24,16 +24,26 @@ listen = "0.0.0.0:8080"
 # Options: "auto" (uses CPU cores), or specific number like "4"
 workers = "auto"
 
-# Maximum concurrent connections
+# Maximum concurrent connections, across the HTTP and HTTPS listeners combined.
+# At the limit the server stops accepting, leaving new connections in the
+# kernel backlog until a slot frees up. Each listener reserves one slot while
+# waiting for a connection, so keep this comfortably above the listener count.
 max_connections = 10000
 
-# Keep-alive timeout in seconds
+# How long a connection may hold a slot without a request in flight, in
+# seconds. Covers the TLS handshake, reading each request head, and the idle
+# wait between keep-alive requests; a connection that exceeds it is closed.
+# Set to 0 to disable (not recommended — it is what bounds slowloris).
 keepalive_timeout = 75
 
-# Request timeout in seconds
+# How long one request may take to produce a response, in seconds. Covers
+# reading the request body, cache lookups, filesystem work and PHP execution;
+# a request that exceeds it is answered with 504 Gateway Timeout.
+# Set to 0 to disable (not recommended — it is what bounds a stalled upload).
 request_timeout = 60
 
 # Request body size limit (e.g., "10M", "100K", "1G")
+# A request whose body exceeds this is answered with 413 Payload Too Large.
 max_body_size = "100M"
 
 # Server header (set to empty string to hide)
@@ -46,23 +56,36 @@ server_header = "VeloServe"
 # error_log = "/var/log/veloserve/error.log"
 
 # -----------------------------------------------------------------------------
+# Control API Settings
+# -----------------------------------------------------------------------------
+# The /api/v1/* control API answers on the listener above and can purge every
+# site's cache, so it refuses all requests until at least one bearer token is
+# configured. On cPanel the WHM plugin writes and reloads this block when an
+# operator creates or revokes a token; VELOSERVE_API_TOKEN adds one more without
+# writing the secret to disk.
+# [api]
+# tokens = ["a-generated-secret"]
+
+# -----------------------------------------------------------------------------
 # TLS/HTTPS Settings
 # -----------------------------------------------------------------------------
-[tls]
-# Enable TLS
-enable = false
-
-# Certificate file path
-# cert_file = "/etc/veloserve/ssl/cert.pem"
-
-# Private key file path
-# key_file = "/etc/veloserve/ssl/key.pem"
-
-# Minimum TLS version: "1.2" or "1.3"
-min_version = "1.2"
-
-# ALPN protocols
-alpn = ["h2", "http/1.1"]
+# HTTPS is enabled by setting [server] listen_ssl together with a usable
+# certificate — either the [ssl] section below, or per-virtualhost
+# ssl_certificate / ssl_certificate_key.
+# [ssl]
+# # Certificate file path
+# cert = "/etc/veloserve/ssl/cert.pem"
+#
+# # Private key file path
+# key = "/etc/veloserve/ssl/key.pem"
+#
+# # TLS versions to serve. Accepted values are "TLSv1.2" and "TLSv1.3"; TLS 1.0,
+# # TLS 1.1 and SSLv2/v3 are not supported and are rejected at startup rather
+# # than ignored. Listing only "TLSv1.3" turns TLS 1.2 off.
+# protocols = ["TLSv1.2", "TLSv1.3"]
+#
+# # Staple OCSP responses (parsed, not yet implemented)
+# ocsp_stapling = false
 
 # -----------------------------------------------------------------------------
 # PHP Settings
@@ -202,7 +225,12 @@ index = ["index.php", "index.html", "index.htm"]
 # PHP enabled for this vhost (overrides global)
 # php_enable = true
 
-# Custom error pages
+# Custom error pages, keyed by status code (4xx and 5xx only). Each value is a
+# path under this virtual host's document root. Only errors VeloServe generates
+# itself are replaced — a 404 or 500 produced by a PHP application keeps that
+# application's own response. PHP error pages are not supported, and a page that
+# is missing, is not a regular file or is larger than 1 MiB falls back to the
+# built-in body.
 # error_pages = { 404 = "/404.html", 500 = "/500.html" }
 
 # Access log for this vhost
@@ -228,11 +256,11 @@ exclude = [
     "/my-account/*"
 ]
 
-# Vary cache by these cookies
-# vary_cookies = ["wordpress_logged_in_*"]
-
-# Vary cache by these headers
-# vary_headers = ["Accept-Encoding", "Accept-Language"]
+# Cache a separate entry per value of these request headers.
+# Values are compared case-insensitively and order-insensitively, so
+# "gzip, deflate" and "deflate,gzip" share one entry. A request that omits a
+# listed header is its own variant.
+# vary = ["Accept-Encoding", "Accept-Language"]
 
 # -----------------------------------------------------------------------------
 # WordPress Optimization (when platform = "wordpress")

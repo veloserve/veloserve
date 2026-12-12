@@ -3,10 +3,13 @@
 //! Handles incoming HTTP requests similar to Nginx/Apache/LiteSpeed.
 //! Supports static files, PHP processing, and URL rewriting.
 
-use crate::cache::{build_page_cache_key, build_page_cache_key_scoped, CacheManager};
+use crate::cache::{
+    build_page_cache_key, build_page_cache_key_scoped, build_page_cache_key_with_vary,
+    CacheManager, CachedResponse,
+};
 use crate::config::Config;
 use crate::php::sapi::PhpResponse;
-use crate::php::PhpPool;
+use crate::php::{ConnectionInfo, PhpPool};
 use crate::server::cache_warmer::{CacheWarmer, WarmRequestPayload};
 use crate::server::metrics::SERVER_METRICS;
 use crate::server::static_files::StaticFileHandler;
@@ -14,8 +17,10 @@ use crate::server::static_files::StaticFileHandler;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
-use http_body_util::{BodyExt, Full};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE, WWW_AUTHENTICATE,
+};
 use hyper::http::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use once_cell::sync::Lazy;
@@ -42,6 +47,8 @@ pub struct RequestHandler {
     warmer: Arc<CacheWarmer>,
     php_pool: Arc<PhpPool>,
     static_handler: StaticFileHandler,
+    /// Connection the request being handled arrived on
+    conn: ConnectionInfo,
 }
 
 /// Result of resolving a PHP script path
@@ -63,12 +70,51 @@ struct CacheContext {
     ttl: Duration,
 }
 
+/// Marks a response VeloServe generated itself, so a virtual host's custom
+/// error page may replace it. Responses coming back from an application never
+/// carry it, so their bodies are left alone.
+const INTERNAL_ERROR_MARKER: &str = "x-veloserve-internal-error";
+
+/// Upper bound on a custom error page read from disk.
+const MAX_ERROR_PAGE_BYTES: u64 = 1024 * 1024;
+
 const INVALIDATION_DEDUPE_WINDOW_SECS: u64 = 15;
 const INVALIDATION_RATE_WINDOW_SECS: u64 = 60;
 const INVALIDATION_RATE_LIMIT: usize = 120;
 const INVALIDATION_MAX_TARGETS: usize = 128;
 const INVALIDATION_MAX_GROUPS: usize = 32;
 const INVALIDATION_MAX_TAGS_PER_GROUP: usize = 64;
+
+/// Response headers that must not be stored alongside a cached body: hop-by-hop
+/// headers (RFC 9110 7.6.1), headers describing the transfer rather than the
+/// representation, and the ones `cached_response` regenerates for every reply.
+///
+/// Names are compared against `HeaderName::as_str()`, which is always lowercase.
+const UNCACHEABLE_RESPONSE_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    // Recomputed from the stored body, and zeroed for HEAD.
+    "content-length",
+    // Stored as the entry's own content type.
+    "content-type",
+    // A cached body is served to every client, so a session cookie must never
+    // ride along. `finalize_response` already refuses to cache these responses;
+    // this keeps that true if the caching predicate is ever loosened.
+    "set-cookie",
+    // Regenerated per response.
+    "server",
+    "x-powered-by",
+    "x-cache",
+    // Per-response freshness, meaningless once replayed from cache.
+    "age",
+    "date",
+];
 
 static INVALIDATION_GUARD: Lazy<InvalidationGuard> = Lazy::new(InvalidationGuard::default);
 
@@ -81,6 +127,14 @@ struct InvalidationGuard {
 enum InvalidationGuardResult {
     Accepted { deduped: bool },
     RateLimited,
+}
+
+/// Why a request body was not read in full.
+enum BodyLimitError {
+    /// The body is larger than `[server] max_body_size`.
+    TooLarge,
+    /// The body could not be read off the connection.
+    Read(anyhow::Error),
 }
 
 impl InvalidationGuard {
@@ -164,6 +218,7 @@ impl RequestHandler {
         cache: Arc<CacheManager>,
         warmer: Arc<CacheWarmer>,
         php_pool: Arc<PhpPool>,
+        conn: ConnectionInfo,
     ) -> Self {
         let static_handler = StaticFileHandler::new();
 
@@ -173,6 +228,7 @@ impl RequestHandler {
             warmer,
             php_pool,
             static_handler,
+            conn,
         }
     }
 
@@ -191,7 +247,6 @@ impl RequestHandler {
     ) -> Result<Response<Full<Bytes>>> {
         SERVER_METRICS.record_request();
 
-        let method = req.method().clone();
         let path = req.uri().path().to_string();
 
         // Health check endpoint (internal)
@@ -201,17 +256,34 @@ impl RequestHandler {
 
         // API endpoints (internal)
         if path.starts_with("/api/v1/") {
-            return self.handle_api(req).await;
+            let mut response = self.handle_api(req).await?;
+            response.headers_mut().remove(INTERNAL_ERROR_MARKER);
+            return Ok(response);
         }
 
         // Find the virtual host and document root
         let (doc_root, vhost) = self.find_vhost(&req);
         debug!("Document root: {:?}, path: {}", doc_root, path);
 
+        let response = self.handle_site_request(req, &doc_root, vhost).await?;
+
+        Ok(self.apply_error_page(response, &doc_root, vhost).await)
+    }
+
+    /// Serve a request against a virtual host's document root.
+    async fn handle_site_request(
+        &self,
+        req: Request<hyper::body::Incoming>,
+        doc_root: &Path,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> Result<Response<Full<Bytes>>> {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+
         let cache_context = self.cache_context(&req, &path, vhost);
         if let Some(context) = &cache_context {
-            if let Some((data, content_type)) = self.cache.get_with_metadata(&context.key).await {
-                return self.cached_response(&method, &data, &content_type);
+            if let Some(cached) = self.cache.get_with_metadata(&context.key).await {
+                return self.cached_response(&method, &cached);
             }
         }
 
@@ -229,9 +301,18 @@ impl RequestHandler {
         let (parts, incoming_body) = req.into_parts();
 
         let body = if method == Method::POST || method == Method::PUT {
-            match incoming_body.collect().await {
-                Ok(collected) => collected.to_bytes().to_vec(),
-                Err(e) => {
+            match self.read_body_limited(&parts.headers, incoming_body).await {
+                Ok(collected) => collected.to_vec(),
+                Err(BodyLimitError::TooLarge) => {
+                    warn!(
+                        "Rejected {} {}: request body exceeds max_body_size ({} bytes)",
+                        method,
+                        path,
+                        self.config.server.max_body_size_bytes()
+                    );
+                    return self.payload_too_large();
+                }
+                Err(BodyLimitError::Read(e)) => {
                     warn!("Failed to read request body: {}", e);
                     Vec::new()
                 }
@@ -246,14 +327,19 @@ impl RequestHandler {
         // === NGINX/APACHE-STYLE REQUEST PROCESSING ===
 
         // Step 1: Try the exact URI as a file
-        let file_path = self.resolve_path(&doc_root, &path);
+        let Some(file_path) = self.resolve_path(doc_root, &path) else {
+            let response = self.forbidden("Path is outside the document root")?;
+            return self
+                .finalize_response(response, cache_context.as_ref(), &method)
+                .await;
+        };
 
         if file_path.is_file() {
             // Exact file exists
             if self.is_php_file(&file_path) {
                 // PHP file - execute it
                 let response = self
-                    .execute_php(req_parts, &doc_root, &file_path, &path, "", body)
+                    .execute_php(req_parts, doc_root, &file_path, &path, "", body)
                     .await?;
                 return self
                     .finalize_response(response, cache_context.as_ref(), &method)
@@ -271,12 +357,15 @@ impl RequestHandler {
         if file_path.is_dir() {
             for index in &index_files {
                 let index_path = file_path.join(index);
-                if index_path.is_file() {
+                // The directory passed the containment check, but the index
+                // file inside it can still be a symlink pointing out of the
+                // document root.
+                if index_path.is_file() && is_within_doc_root(&doc_root, &index_path) {
                     let index_uri = format!("{}/{}", path.trim_end_matches('/'), index);
 
                     if self.is_php_file(&index_path) {
                         let response = self
-                            .execute_php(req_parts, &doc_root, &index_path, &index_uri, "", body)
+                            .execute_php(req_parts, doc_root, &index_path, &index_uri, "", body)
                             .await?;
                         return self
                             .finalize_response(response, cache_context.as_ref(), &method)
@@ -298,11 +387,11 @@ impl RequestHandler {
 
         // Step 3: Check for PHP file with PATH_INFO
         // This handles URLs like /index.php/page/1 or /blog.php/post/hello
-        if let Some(php_info) = self.resolve_php_path_info(&doc_root, &path) {
+        if let Some(php_info) = self.resolve_php_path_info(doc_root, &path) {
             let response = self
                 .execute_php(
                     req_parts,
-                    &doc_root,
+                    doc_root,
                     &php_info.script_filename,
                     &php_info.script_name,
                     &php_info.path_info,
@@ -319,7 +408,7 @@ impl RequestHandler {
         if self.php_pool.is_available() {
             // Try /index.php with the original URI as PATH_INFO
             let front_controller = doc_root.join("index.php");
-            if front_controller.is_file() {
+            if front_controller.is_file() && is_within_doc_root(&doc_root, &front_controller) {
                 debug!(
                     "Using front controller pattern: index.php with PATH_INFO={}",
                     path
@@ -327,7 +416,7 @@ impl RequestHandler {
                 let response = self
                     .execute_php(
                         req_parts,
-                        &doc_root,
+                        doc_root,
                         &front_controller,
                         "/index.php",
                         &path,
@@ -344,6 +433,39 @@ impl RequestHandler {
         let response = self.not_found()?;
         self.finalize_response(response, cache_context.as_ref(), &method)
             .await
+    }
+
+    /// Read a request body, enforcing `[server] max_body_size`.
+    ///
+    /// A `Content-Length` over the cap is refused before any of the body is
+    /// read; everything else is streamed through a limit, so a chunked upload
+    /// that declares no length (or under-declares it) is bounded too.
+    async fn read_body_limited(
+        &self,
+        headers: &HeaderMap,
+        body: hyper::body::Incoming,
+    ) -> std::result::Result<Bytes, BodyLimitError> {
+        let limit = self.config.server.max_body_size_bytes();
+
+        if let Some(declared) = declared_content_length(headers) {
+            if declared > limit {
+                return Err(BodyLimitError::TooLarge);
+            }
+        }
+
+        // A 32-bit host cannot buffer more than usize::MAX anyway.
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+
+        match Limited::new(body, limit).collect().await {
+            Ok(collected) => Ok(collected.to_bytes()),
+            Err(err) if err.downcast_ref::<LengthLimitError>().is_some() => {
+                Err(BodyLimitError::TooLarge)
+            }
+            Err(err) => Err(BodyLimitError::Read(anyhow!(
+                "failed to read request body: {}",
+                err
+            ))),
+        }
     }
 
     /// Check if a file is a PHP file
@@ -372,7 +494,9 @@ impl RequestHandler {
 
             // Check if this accumulated path is a PHP file
             if part.ends_with(".php") || part.contains(".php") {
-                let script_path = self.resolve_path(doc_root, &accumulated_path);
+                // Bail out of PATH_INFO resolution entirely rather than trying
+                // a longer prefix of the same untrusted path.
+                let script_path = self.resolve_path(doc_root, &accumulated_path)?;
                 if script_path.is_file() && self.is_php_file(&script_path) {
                     // Found a PHP file - rest is PATH_INFO
                     let path_info = if i + 1 < parts.len() {
@@ -428,6 +552,7 @@ impl RequestHandler {
                     script_name,
                     path_info,
                     &body,
+                    &self.conn,
                 )
                 .await
             {
@@ -448,6 +573,7 @@ impl RequestHandler {
                     script_name,
                     path_info,
                     &body,
+                    &self.conn,
                 )
                 .await
             {
@@ -473,6 +599,11 @@ impl RequestHandler {
         let mut content_type_set = false;
         // Headers is a Vec to support multiple headers with same name (e.g., Set-Cookie)
         for (name, value) in &resp.headers {
+            // A script must not be able to set VeloServe's internal marker and
+            // have its own error body swapped for the virtual host's page.
+            if name.eq_ignore_ascii_case(INTERNAL_ERROR_MARKER) {
+                continue;
+            }
             if name.eq_ignore_ascii_case("content-type") {
                 content_type_set = true;
             }
@@ -637,12 +768,21 @@ impl RequestHandler {
     }
 
     /// Handle API requests
+    ///
+    /// Every route here is privileged — purging caches, queueing crawls,
+    /// registering sites, and reading back the server configuration — and the
+    /// control API shares the public listener with customer sites, so the
+    /// credential is checked before any route is dispatched.
     async fn handle_api(
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
         let path = req.uri().path().to_string();
         let method = req.method().clone();
+
+        if let Err(rejection) = self.authorize_api_request(req.headers()) {
+            return self.api_auth_response(&method, &path, rejection);
+        }
 
         if method == Method::GET && path == "/api/v1/status" {
             return self.api_status();
@@ -792,7 +932,17 @@ impl RequestHandler {
             );
         }
 
-        let body = req.into_body().collect().await?.to_bytes();
+        let body = match self.read_body_limited(&headers, req.into_body()).await {
+            Ok(body) => body,
+            Err(BodyLimitError::TooLarge) => {
+                return self.json_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds server.max_body_size",
+                    Some(request_id),
+                )
+            }
+            Err(BodyLimitError::Read(err)) => return Err(err),
+        };
         let mut invalidation: InvalidationRequest = match serde_json::from_slice(&body) {
             Ok(payload) => payload,
             Err(err) => {
@@ -921,9 +1071,9 @@ impl RequestHandler {
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
-        let method = req.method().clone();
-        let payload = if method == Method::GET {
-            let query = req.uri().query().unwrap_or("");
+        let (parts, incoming_body) = req.into_parts();
+        let payload = if parts.method == Method::GET {
+            let query = parts.uri.query().unwrap_or("");
             let urls: Vec<String> = query
                 .split('&')
                 .filter_map(|part| part.strip_prefix("url="))
@@ -942,7 +1092,17 @@ impl RequestHandler {
                 strategy,
             }
         } else {
-            let body = req.into_body().collect().await?.to_bytes();
+            let body = match self.read_body_limited(&parts.headers, incoming_body).await {
+                Ok(body) => body,
+                Err(BodyLimitError::TooLarge) => {
+                    return self.json_error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body exceeds server.max_body_size",
+                        None,
+                    )
+                }
+                Err(BodyLimitError::Read(err)) => return Err(err),
+            };
             serde_json::from_slice::<WarmRequestPayload>(&body).map_err(|err| {
                 anyhow!(
                     "invalid warm request payload: {}. expected JSON with urls/domain/trigger/strategy",
@@ -964,7 +1124,18 @@ impl RequestHandler {
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
-        let body = req.into_body().collect().await?.to_bytes();
+        let (parts, incoming_body) = req.into_parts();
+        let body = match self.read_body_limited(&parts.headers, incoming_body).await {
+            Ok(body) => body,
+            Err(BodyLimitError::TooLarge) => {
+                return self.json_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds server.max_body_size",
+                    None,
+                )
+            }
+            Err(BodyLimitError::Read(err)) => return Err(err),
+        };
         let payload: serde_json::Value =
             serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
         let node_id = payload
@@ -1047,25 +1218,30 @@ impl RequestHandler {
         (PathBuf::from("/var/www/html"), None)
     }
 
-    /// Resolve path to file system path (with security checks)
-    fn resolve_path(&self, doc_root: &Path, path: &str) -> PathBuf {
-        let clean_path = path.trim_start_matches('/');
-        let decoded = percent_encoding::percent_decode_str(clean_path)
-            .decode_utf8_lossy()
-            .to_string();
+    /// Resolve a request path to a file system path inside `doc_root`.
+    ///
+    /// Returns `None` when the request cannot be mapped into the document root,
+    /// in which case the caller must not serve or execute anything.
+    fn resolve_path(&self, doc_root: &Path, path: &str) -> Option<PathBuf> {
+        let resolved = doc_root.join(normalize_request_path(path));
 
-        // Security: prevent directory traversal
-        let path = PathBuf::from(&decoded);
-        let normalized: PathBuf = path
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::ParentDir))
-            .collect();
-
-        doc_root.join(normalized)
+        if is_within_doc_root(doc_root, &resolved) {
+            Some(resolved)
+        } else {
+            warn!(
+                "Refusing request escaping document root: uri={}, doc_root={:?}",
+                path, doc_root
+            );
+            None
+        }
     }
 
     /// Generate cache key for request
-    fn cache_key(&self, req: &Request<hyper::body::Incoming>) -> String {
+    fn cache_key(
+        &self,
+        req: &Request<hyper::body::Incoming>,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> String {
         let host = req
             .headers()
             .get("host")
@@ -1077,13 +1253,47 @@ impl RequestHandler {
             .map(|pq| pq.as_str())
             .unwrap_or(req.uri().path());
 
-        build_page_cache_key_scoped(
+        let scoped = build_page_cache_key_scoped(
             host,
             self.cache_site(req).as_deref(),
             self.cache_store(req).as_deref(),
             self.cache_variant(req).as_deref(),
             path,
-        )
+            self.conn.is_https,
+        );
+
+        build_page_cache_key_with_vary(scoped, &self.cache_vary_values(req, vhost))
+    }
+
+    /// Read the vhost's configured `[virtualhost.cache] vary` headers off the request.
+    ///
+    /// A configured header that the request did not send is reported as `None`
+    /// rather than dropped, so its absence stays part of the cache key. A header
+    /// that is present but not valid UTF-8 is read lossily rather than treated as
+    /// absent, so a malformed value cannot share the entry of a request that
+    /// omitted the header entirely.
+    fn cache_vary_values(
+        &self,
+        req: &Request<hyper::body::Incoming>,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> Vec<(String, Option<String>)> {
+        let Some(vary) = vhost.and_then(|v| v.cache.as_ref()).map(|c| &c.vary) else {
+            return Vec::new();
+        };
+
+        vary.iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                // `HeaderMap` lookup is already case-insensitive, so the configured
+                // spelling needs no normalization here.
+                let value = req
+                    .headers()
+                    .get(name)
+                    .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+                (name.to_string(), value)
+            })
+            .collect()
     }
 
     fn cache_site(&self, req: &Request<hyper::body::Incoming>) -> Option<String> {
@@ -1331,7 +1541,7 @@ impl RequestHandler {
             .unwrap_or(self.config.cache.default_ttl);
 
         Some(CacheContext {
-            key: self.cache_key(req),
+            key: self.cache_key(req, vhost),
             domain: host,
             path: path.to_string(),
             ttl: Duration::from_secs(ttl),
@@ -1398,15 +1608,21 @@ impl RequestHandler {
     fn cached_response(
         &self,
         method: &Method,
-        body: &[u8],
-        content_type: &str,
+        cached: &CachedResponse,
     ) -> Result<Response<Full<Bytes>>> {
+        let body = cached.data.as_slice();
         let mut builder = Response::builder()
             .status(StatusCode::OK)
-            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_TYPE, cached.content_type.as_str())
             .header("Server", crate::SERVER_NAME)
             .header("X-Powered-By", format!("VeloServe/{}", crate::VERSION))
             .header("X-Cache", "HIT");
+
+        // Replay the headers the application set on the miss, so the same URL
+        // is not security-hardened from origin and bare from cache.
+        for (name, value) in &cached.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
 
         if method == Method::HEAD {
             builder = builder.header(CONTENT_LENGTH, body.len().to_string());
@@ -1462,6 +1678,8 @@ impl RequestHandler {
             return Ok(response);
         }
 
+        let headers = Self::cacheable_response_headers(response.headers());
+
         let (parts, body) = response.into_parts();
         let body = body.collect().await?.to_bytes();
         let body_vec = body.to_vec();
@@ -1471,6 +1689,7 @@ impl RequestHandler {
                 &context.key,
                 body_vec,
                 &content_type,
+                headers,
                 vec![
                     format!("domain:{}", context.domain),
                     format!("path:{}{}", context.domain, context.path),
@@ -1486,7 +1705,104 @@ impl RequestHandler {
         Ok(response)
     }
 
+    /// Pick the response headers worth storing next to a cached body.
+    ///
+    /// Everything in `UNCACHEABLE_RESPONSE_HEADERS` is dropped; the rest is
+    /// replayed verbatim by `cached_response`.
+    fn cacheable_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .filter(|(name, _)| !UNCACHEABLE_RESPONSE_HEADERS.contains(&name.as_str()))
+            .filter_map(|(name, value)| {
+                // A value we cannot render back as text can never be replayed.
+                let value = value.to_str().ok()?;
+                Some((name.as_str().to_string(), value.to_string()))
+            })
+            .collect()
+    }
+
     // === Response Helpers ===
+
+    /// Replace a server-generated error body with the virtual host's
+    /// `error_pages` entry for that status code.
+    ///
+    /// Only responses VeloServe built itself are eligible: a 404 or a 500 that
+    /// came out of a PHP application keeps the application's own body, the way
+    /// nginx leaves upstream errors alone unless told to intercept them.
+    ///
+    /// Any failure to read the configured page is logged and falls back to the
+    /// built-in body, so a mistyped path cannot turn an error into a worse one.
+    async fn apply_error_page(
+        &self,
+        mut response: Response<Full<Bytes>>,
+        doc_root: &Path,
+        vhost: Option<&crate::config::VirtualHostConfig>,
+    ) -> Response<Full<Bytes>> {
+        if response
+            .headers_mut()
+            .remove(INTERNAL_ERROR_MARKER)
+            .is_none()
+        {
+            return response;
+        }
+
+        let status = response.status();
+        let Some(configured) = vhost.and_then(|v| v.error_pages.get(&status.as_u16())) else {
+            return response;
+        };
+
+        // Resolved like a request path: `..` cannot escape the document root,
+        // and a page that is a symlink out of it is refused (falls back to the
+        // built-in body) rather than read.
+        let Some(page_path) = self.resolve_path(doc_root, configured) else {
+            warn!(
+                "Ignoring custom error page for {}: {} resolves outside the document root",
+                status.as_u16(),
+                configured
+            );
+            return response;
+        };
+
+        // Serving a PHP error page as a static file would hand out its source,
+        // and executing it here would re-enter the request pipeline.
+        if self.is_php_file(&page_path) {
+            warn!(
+                "Ignoring custom error page for {}: PHP error pages are not supported ({})",
+                status.as_u16(),
+                configured
+            );
+            return response;
+        }
+
+        let body = match read_error_page(&page_path).await {
+            Ok(body) => body,
+            Err(e) => {
+                warn!(
+                    "Custom error page for {} is unusable ({}): {}",
+                    status.as_u16(),
+                    page_path.display(),
+                    e
+                );
+                return response;
+            }
+        };
+
+        debug!(
+            "Serving custom error page {} for status {}",
+            page_path.display(),
+            status.as_u16()
+        );
+
+        let content_type = self.static_handler.guess_mime_type(&page_path);
+        let (mut parts, _) = response.into_parts();
+        parts
+            .headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        // hyper derives the length from the new body.
+        parts.headers.remove(CONTENT_LENGTH);
+
+        Response::from_parts(parts, Full::new(Bytes::from(body)))
+    }
 
     fn health_check(&self) -> Result<Response<Full<Bytes>>> {
         Response::builder()
@@ -1513,6 +1829,7 @@ impl RequestHandler {
             .status(StatusCode::NOT_FOUND)
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Server", crate::SERVER_NAME)
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1536,6 +1853,29 @@ impl RequestHandler {
             .status(StatusCode::FORBIDDEN)
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Server", crate::SERVER_NAME)
+            .header(INTERNAL_ERROR_MARKER, "1")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| anyhow!("Failed to build response: {}", e))
+    }
+
+    fn payload_too_large(&self) -> Result<Response<Full<Bytes>>> {
+        let body = r#"<!DOCTYPE html>
+<html>
+<head><title>413 Payload Too Large</title></head>
+<body>
+<h1>413 Payload Too Large</h1>
+<p>The request body exceeds the maximum size accepted by this server.</p>
+<hr>
+<p><em>VeloServe</em></p>
+</body>
+</html>"#;
+
+        Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Server", crate::SERVER_NAME)
+            .header("Connection", "close")
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1546,6 +1886,7 @@ impl RequestHandler {
             .header("Content-Type", "text/plain")
             .header("Server", crate::SERVER_NAME)
             .header("Allow", "GET, HEAD, POST")
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from("Method Not Allowed")))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1569,6 +1910,7 @@ impl RequestHandler {
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Server", crate::SERVER_NAME)
+            .header(INTERNAL_ERROR_MARKER, "1")
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
@@ -1592,6 +1934,71 @@ impl RequestHandler {
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
 
+    /// Check the control-API credential on an `/api/v1/*` request
+    ///
+    /// Fails closed: with no token configured there is no credential a caller
+    /// could present, so every request is refused rather than served anonymously.
+    fn authorize_api_request(&self, headers: &HeaderMap) -> Result<(), ApiAuthRejection> {
+        let presented = bearer_token(headers);
+
+        // Every configured token is compared, with no early exit, so the time
+        // taken does not reveal which token matched or how many are configured.
+        let mut configured = false;
+        let mut matched = false;
+        for expected in self.config.api.accepted_tokens() {
+            configured = true;
+            if let Some(presented) = presented {
+                matched |= constant_time_eq(presented.as_bytes(), expected.as_bytes());
+            }
+        }
+
+        if !configured {
+            return Err(ApiAuthRejection::NotConfigured);
+        }
+        if matched {
+            Ok(())
+        } else {
+            Err(ApiAuthRejection::Unauthorized)
+        }
+    }
+
+    /// Build the refusal for an unauthorized control-API request
+    fn api_auth_response(
+        &self,
+        method: &Method,
+        path: &str,
+        rejection: ApiAuthRejection,
+    ) -> Result<Response<Full<Bytes>>> {
+        match rejection {
+            ApiAuthRejection::NotConfigured => {
+                warn!(
+                    "refused {} {}: control API has no tokens configured (set [api] tokens or {})",
+                    method,
+                    path,
+                    crate::config::API_TOKEN_ENV_VAR
+                );
+                self.json_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "control API is disabled: no API tokens are configured on this server",
+                    None,
+                )
+            }
+            ApiAuthRejection::Unauthorized => {
+                warn!("refused {} {}: missing or invalid API token", method, path);
+                let mut response = self.json_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "control API requires a valid `Authorization: Bearer <token>` header",
+                    None,
+                )?;
+                response.headers_mut().insert(
+                    WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Bearer realm=\"veloserve-api\""),
+                );
+                Ok(response)
+            }
+        }
+    }
+
     fn json_error_response(
         &self,
         status: StatusCode,
@@ -1607,6 +2014,86 @@ impl RequestHandler {
         }
         self.json_response_with_status(status, payload)
     }
+}
+
+/// Percent-decode a request path and reduce it to a relative path that cannot
+/// escape the document root it is joined onto.
+///
+/// Only `Component::Normal` segments survive. That drops `..` (traversal), `.`,
+/// and — the part that matters most — a root component, because `Path::join`
+/// with an absolute path throws the document root away entirely. Decoding
+/// happens before normalization, so `%2f` and `%2e%2e` are treated exactly like
+/// a literal `/` and `..`.
+fn normalize_request_path(path: &str) -> PathBuf {
+    let decoded = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .to_string();
+
+    PathBuf::from(&decoded)
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Verify that a resolved path really lives inside `doc_root` on disk.
+///
+/// `normalize_request_path` already guarantees containment lexically;
+/// canonicalizing covers the one case it cannot see, a symlink under the
+/// document root pointing out of it — on shared hosting, at another tenant.
+fn is_within_doc_root(doc_root: &Path, resolved: &Path) -> bool {
+    let real_target = match std::fs::canonicalize(resolved) {
+        Ok(target) => target,
+        // Nothing on disk to serve or execute, so there is nothing to leak;
+        // the lexical normalization above is all this path needs.
+        Err(_) => return true,
+    };
+
+    match std::fs::canonicalize(doc_root) {
+        Ok(real_root) => real_target.starts_with(&real_root),
+        // The document root itself cannot be resolved - refuse rather than
+        // guess at what the target is relative to.
+        Err(_) => false,
+    }
+}
+
+/// Why a control-API request was refused
+enum ApiAuthRejection {
+    /// No token is configured, so the control API is unusable by anyone
+    NotConfigured,
+    /// A token is configured, but the request did not present a matching one
+    Unauthorized,
+}
+
+/// Extract the credential from an `Authorization: Bearer <token>` header
+///
+/// The WordPress plugin already sends this shape, so the server is meeting a
+/// contract its clients implement rather than defining a new one.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Compare two secrets without leaking their common prefix through timing
+///
+/// Length is compared eagerly — that only reveals how long the token is, which
+/// an attacker gains nothing from — but equal-length candidates are always
+/// compared in full.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 fn normalize_domain(raw: &str) -> Result<String> {
@@ -1681,6 +2168,16 @@ fn normalize_tag(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
+fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1690,4 +2187,213 @@ fn now_epoch_secs() -> u64 {
 
 fn generate_request_id() -> String {
     format!("inv-{}", now_epoch_secs())
+}
+
+/// Read a custom error page, rejecting anything that is not a small regular file.
+async fn read_error_page(path: &Path) -> Result<Vec<u8>> {
+    let metadata = tokio::fs::metadata(path).await?;
+
+    if !metadata.is_file() {
+        return Err(anyhow!("not a regular file"));
+    }
+
+    if metadata.len() > MAX_ERROR_PAGE_BYTES {
+        return Err(anyhow!(
+            "{} bytes exceeds the {} byte limit",
+            metadata.len(),
+            MAX_ERROR_PAGE_BYTES
+        ));
+    }
+
+    Ok(tokio::fs::read(path).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with_authorization(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn bearer_token_reads_the_credential() {
+        let headers = headers_with_authorization("Bearer s3cret");
+        assert_eq!(bearer_token(&headers), Some("s3cret"));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        // curl, WordPress and hand-written clients all disagree on casing.
+        for value in ["bearer s3cret", "BEARER s3cret", "BeArEr s3cret"] {
+            assert_eq!(
+                bearer_token(&headers_with_authorization(value)),
+                Some("s3cret")
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_token_rejects_other_schemes_and_empty_credentials() {
+        for value in ["Basic s3cret", "s3cret", "Bearer", "Bearer    "] {
+            assert_eq!(
+                bearer_token(&headers_with_authorization(value)),
+                None,
+                "value: {:?}",
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn missing_authorization_header_yields_no_token() {
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_secrets() {
+        assert!(constant_time_eq(b"s3cret", b"s3cret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"s3cret", b"s3crat"));
+        // A correct prefix must not pass.
+        assert!(!constant_time_eq(b"s3cret", b"s3cre"));
+        assert!(!constant_time_eq(b"s3cre", b"s3cret"));
+    }
+
+    // --- document-root containment (#37) ---
+    #[test]
+    fn normalizes_ordinary_paths() {
+        assert_eq!(
+            normalize_request_path("/index.html"),
+            PathBuf::from("index.html")
+        );
+        assert_eq!(
+            normalize_request_path("/blog/post/index.php"),
+            PathBuf::from("blog/post/index.php")
+        );
+        assert_eq!(
+            normalize_request_path("/my%20file.txt"),
+            PathBuf::from("my file.txt")
+        );
+        assert_eq!(normalize_request_path("/"), PathBuf::new());
+    }
+
+    #[test]
+    fn strips_traversal_segments() {
+        assert_eq!(
+            normalize_request_path("/../../etc/passwd"),
+            PathBuf::from("etc/passwd")
+        );
+        assert_eq!(
+            normalize_request_path("/a/../../b/./c"),
+            PathBuf::from("a/b/c")
+        );
+        assert_eq!(
+            normalize_request_path("/%2e%2e/%2e%2e/etc/passwd"),
+            PathBuf::from("etc/passwd")
+        );
+    }
+
+    /// The regression this whole change exists for: an encoded separator used
+    /// to survive the leading-slash trim, decode into a root component, and
+    /// make `Path::join` discard the document root.
+    #[test]
+    fn encoded_separators_cannot_produce_an_absolute_path() {
+        let doc_root = Path::new("/home/alice/public_html");
+
+        for uri in [
+            "/%2Fetc%2Fpasswd",
+            "/%2fhome%2fbob%2fpublic_html%2fwp-config.php",
+            "//etc/passwd",
+        ] {
+            let normalized = normalize_request_path(uri);
+            assert!(
+                normalized.is_relative(),
+                "{} normalized to an absolute path: {:?}",
+                uri,
+                normalized
+            );
+            assert!(
+                doc_root.join(&normalized).starts_with(doc_root),
+                "{} escaped the document root",
+                uri
+            );
+        }
+    }
+
+    #[test]
+    fn containment_allows_files_under_the_doc_root() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+        let nested = doc_root.path().join("assets");
+        std::fs::create_dir(&nested).expect("create nested dir");
+        std::fs::write(nested.join("app.css"), "body{}").expect("write file");
+
+        assert!(is_within_doc_root(doc_root.path(), doc_root.path()));
+        assert!(is_within_doc_root(doc_root.path(), &nested.join("app.css")));
+    }
+
+    #[test]
+    fn containment_allows_paths_that_do_not_exist() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+
+        // A 404 is the caller's job; nothing is on disk to leak here.
+        assert!(is_within_doc_root(
+            doc_root.path(),
+            &doc_root.path().join("missing.html")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn containment_rejects_symlinks_leaving_the_doc_root() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+        let outside = tempfile::tempdir().expect("create outside dir");
+        std::fs::write(outside.path().join("wp-config.php"), "<?php $pw = 'x';")
+            .expect("write secret");
+
+        let link = doc_root.path().join("escape");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("create symlink");
+
+        assert!(!is_within_doc_root(
+            doc_root.path(),
+            &link.join("wp-config.php")
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_error_page_reads_a_regular_file() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let page = dir.path().join("404.html");
+        std::fs::write(&page, "<h1>gone</h1>").expect("write page");
+
+        let body = read_error_page(&page).await.expect("read page");
+        assert_eq!(body, b"<h1>gone</h1>");
+    }
+
+    #[tokio::test]
+    async fn read_error_page_rejects_a_missing_file() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+
+        assert!(read_error_page(&dir.path().join("nope.html"))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_error_page_rejects_a_directory() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+
+        assert!(read_error_page(dir.path()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_error_page_rejects_an_oversized_file() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let page = dir.path().join("500.html");
+        std::fs::write(&page, vec![b'x'; MAX_ERROR_PAGE_BYTES as usize + 1]).expect("write page");
+
+        assert!(read_error_page(&page).await.is_err());
+    }
 }

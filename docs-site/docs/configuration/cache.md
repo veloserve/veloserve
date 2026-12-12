@@ -114,8 +114,19 @@ The `exclude` list supports exact matches and prefix rules with `*`.
 - Skips requests with auth/session cookies (WordPress/PHP session style cookies)
 - Skips responses with `Set-Cookie`, `Cache-Control: private`, or `Cache-Control: no-store`
 - Adds `X-Cache: HIT` or `X-Cache: MISS` response headers
+- Stores the response headers the application set alongside the body and replays
+  them on a hit, so headers like `Cache-Control`, `X-Frame-Options` and
+  `X-Content-Type-Options` are identical on a hit and a miss. Hop-by-hop headers,
+  `Set-Cookie` and the headers VeloServe generates per response (`Server`,
+  `X-Powered-By`, `X-Cache`, `Date`, `Content-Length`) are not stored
 
 ## Cache Management API
+
+Every route below requires `Authorization: Bearer <token>`, where the token comes
+from `[api] tokens` in `veloserve.toml` or the `VELOSERVE_API_TOKEN`
+environment variable. The control API shares the public listener with your sites,
+so it stays refused (`503`) until a token is configured; requests with a missing
+or wrong token get `401`.
 
 ```bash
 # Server status

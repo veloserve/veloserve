@@ -13,6 +13,9 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+/// Obviously-fake credential; never a real secret.
+const TEST_API_TOKEN: &str = "integration-test-token";
+
 struct TestServer {
     addr: SocketAddr,
     _docroot: TempDir,
@@ -31,8 +34,9 @@ impl TestServer {
         let config_dir = tempfile::tempdir().context("create temp config dir")?;
         let config_path = config_dir.path().join("veloserve.toml");
         let config_toml = format!(
-            "[server]\nlisten = \"{}\"\n\n[php]\nenable = false\n\n[cache]\nenable = false\n\n[[virtualhost]]\ndomain = \"*\"\nroot = \"{}\"\nindex = [\"index.html\"]\n",
+            "[server]\nlisten = \"{}\"\n\n[api]\ntokens = [\"{}\"]\n\n[php]\nenable = false\n\n[cache]\nenable = false\n\n[[virtualhost]]\ndomain = \"*\"\nroot = \"{}\"\nindex = [\"index.html\"]\n",
             addr,
+            TEST_API_TOKEN,
             docroot.path().to_string_lossy()
         );
         std::fs::write(&config_path, config_toml).context("write config file")?;
@@ -111,6 +115,7 @@ async fn requests_total(
     let request = Request::builder()
         .method(Method::GET)
         .uri(format!("http://{}/api/v1/metrics", addr))
+        .header("authorization", format!("Bearer {}", TEST_API_TOKEN))
         .body(http_body_util::Empty::<Bytes>::new())
         .context("build metrics request")?;
 

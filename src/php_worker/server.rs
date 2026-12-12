@@ -3,9 +3,12 @@
 //! Manages the socket server that receives PHP requests from VeloServe
 //! and dispatches them to worker processes using EA-PHP or system PHP.
 //! Unix-only: uses Unix domain sockets for IPC.
+//!
+//! The socket has no authentication of its own, so on a shared host the
+//! filesystem permissions on the socket are the entire access control story
+//! and every request that arrives is treated as untrusted input. See
+//! [`crate::sandbox`] for the checks applied to each request.
 
-#[cfg(unix)]
-use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -13,17 +16,44 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
+use std::time::Duration;
 
 #[cfg(unix)]
 use crate::pool::WorkerPool;
 #[cfg(unix)]
-use crate::protocol::{PhpRequest, PhpResponse, RequestType};
+use crate::protocol::{self, PhpRequest, PhpResponse, RequestType};
+#[cfg(unix)]
+use crate::sandbox::Sandbox;
 use crate::Config;
+
+/// Socket mode: owner and group only.
+///
+/// The previous `0o666` let every local user on the box connect. On the
+/// shared-hosting and cPanel deployments this daemon targets, every tenant is
+/// a local user, so a world-writable socket in front of an unauthenticated
+/// "execute this file" service is a cross-tenant privilege escalation.
+#[cfg(unix)]
+const SOCKET_MODE: u32 = 0o660;
+
+/// How long a single connection may take to send its request or receive its
+/// response before the serving thread gives up. Without this a caller can hold
+/// threads open indefinitely and starve the daemon.
+#[cfg(unix)]
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct PhpWorkerServer {
     config: Config,
     #[cfg(unix)]
     pool: Arc<Mutex<WorkerPool>>,
+}
+
+/// Everything a connection thread needs, so the accept loop clones one handle.
+#[cfg(unix)]
+struct ServerContext {
+    pool: Arc<Mutex<WorkerPool>>,
+    sandbox: Arc<Sandbox>,
+    verbose: bool,
 }
 
 impl PhpWorkerServer {
@@ -46,6 +76,26 @@ impl PhpWorkerServer {
 
     #[cfg(unix)]
     pub fn run(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let (sandbox, rejected_roots) = Sandbox::new(&self.config.doc_roots);
+
+        for root in &rejected_roots {
+            eprintln!(
+                "[vephp] WARNING: --docroot {} does not resolve to a directory; ignoring it",
+                root.display()
+            );
+        }
+
+        if sandbox.is_empty() {
+            eprintln!(
+                "[vephp] WARNING: no usable --docroot configured. Execute requests will be \
+                 refused. Pass --docroot <PATH> (repeatable) to allow PHP execution."
+            );
+        } else {
+            for root in sandbox.roots() {
+                println!("[vephp] Document root: {}", root.display());
+            }
+        }
+
         if self.config.socket.starts_with('/') {
             let _ = std::fs::remove_file(&self.config.socket);
 
@@ -60,20 +110,28 @@ impl PhpWorkerServer {
             use std::os::unix::fs::PermissionsExt;
             let metadata = std::fs::metadata(&self.config.socket)?;
             let mut permissions = metadata.permissions();
-            permissions.set_mode(0o666);
+            permissions.set_mode(SOCKET_MODE);
             std::fs::set_permissions(&self.config.socket, permissions)?;
         }
 
-        println!("[vephp] Listening on: {}", self.config.socket);
+        println!(
+            "[vephp] Listening on: {} (mode {:o})",
+            self.config.socket, SOCKET_MODE
+        );
+
+        let context = Arc::new(ServerContext {
+            pool: Arc::clone(&self.pool),
+            sandbox: Arc::new(sandbox),
+            verbose: self.config.verbose,
+        });
 
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let pool = Arc::clone(&self.pool);
-                    let verbose = self.config.verbose;
+                    let context = Arc::clone(&context);
 
                     thread::spawn(move || {
-                        if let Err(e) = handle_connection(stream, pool, verbose) {
+                        if let Err(e) = handle_connection(stream, &context) {
                             eprintln!("[vephp] Connection error: {}", e);
                         }
                     });
@@ -96,17 +154,18 @@ impl PhpWorkerServer {
 #[cfg(unix)]
 fn handle_connection(
     mut stream: UnixStream,
-    pool: Arc<Mutex<WorkerPool>>,
-    verbose: bool,
+    context: &ServerContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut buffer = [0u8; 65536];
-    let bytes_read = stream.read(&mut buffer)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
-    if bytes_read == 0 {
-        return Ok(());
-    }
+    let frame = match protocol::read_frame(&mut stream)? {
+        Some(frame) => frame,
+        // Peer connected and closed without sending anything.
+        None => return Ok(()),
+    };
 
-    let request: PhpRequest = match bincode::deserialize(&buffer[..bytes_read]) {
+    let request: PhpRequest = match bincode::deserialize(&frame) {
         Ok(req) => req,
         Err(e) => {
             let response = PhpResponse::error(&format!("Invalid request: {}", e));
@@ -115,7 +174,7 @@ fn handle_connection(
         }
     };
 
-    if verbose {
+    if context.verbose {
         println!(
             "[vephp] Request: {:?} {}",
             request.request_type,
@@ -124,13 +183,10 @@ fn handle_connection(
     }
 
     let response = match request.request_type {
-        RequestType::Execute => {
-            let mut pool = pool.lock().unwrap();
-            pool.execute(&request)
-        }
+        RequestType::Execute => execute(context, &request),
         RequestType::HealthCheck => PhpResponse::ok("healthy", ""),
         RequestType::Status => {
-            let pool = pool.lock().unwrap();
+            let pool = lock_pool(&context.pool);
             PhpResponse::ok("status", &pool.status_json())
         }
     };
@@ -140,13 +196,43 @@ fn handle_connection(
     Ok(())
 }
 
+/// Validate the requested script, then run it.
+///
+/// The sandbox returns the canonical path and that is what reaches PHP, so the
+/// worker never sees the caller's spelling of the path.
+#[cfg(unix)]
+fn execute(context: &ServerContext, request: &PhpRequest) -> PhpResponse {
+    let script = match context.sandbox.resolve(&request.script_path) {
+        Ok(script) => script,
+        Err(e) => {
+            eprintln!("[vephp] Refused {}: {}", request.script_path.display(), e);
+            // The caller is told it was refused but not which check tripped,
+            // so the socket cannot be used to probe the filesystem.
+            return PhpResponse::error("Refused: script path is not executable by this worker")
+                .with_status(403);
+        }
+    };
+
+    let mut pool = lock_pool(&context.pool);
+    pool.execute(request, &script)
+}
+
+/// Take the pool lock, recovering from a poisoned mutex.
+///
+/// A panic in one connection thread must not turn every later request into a
+/// panic too. The pool's guarded state is worker bookkeeping and a queue, both
+/// of which are safe to keep using after a failed request.
+#[cfg(unix)]
+fn lock_pool(pool: &Mutex<WorkerPool>) -> std::sync::MutexGuard<'_, WorkerPool> {
+    pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(unix)]
 fn send_response(
     stream: &mut UnixStream,
     response: &PhpResponse,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let response_bytes = bincode::serialize(response)?;
-    stream.write_all(&response_bytes)?;
-    stream.flush()?;
+    protocol::write_frame(stream, &response_bytes)?;
     Ok(())
 }
