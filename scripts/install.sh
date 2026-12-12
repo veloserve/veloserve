@@ -70,27 +70,29 @@ install_veloserve() {
     tmp_dir=$(mktemp -d)
     trap "rm -rf ${tmp_dir}" EXIT
 
-    # Construct download URL
-    local os arch ext
-    os=$(echo "$platform" | cut -d'-' -f1)
-    arch=$(echo "$platform" | cut -d'-' -f2)
-    
-    if [ "$os" = "windows" ]; then
-        ext=".exe"
-        archive_ext=".zip"
-    else
-        ext=""
-        archive_ext=".tar.gz"
-    fi
+    # Release files are named after the Rust target they were built for.
+    local target ext="" archive_ext=".tar.gz"
+    case "${platform}" in
+        linux-x86_64)   target="x86_64-unknown-linux-gnu" ;;
+        linux-aarch64)  target="aarch64-unknown-linux-gnu" ;;
+        darwin-x86_64)  target="x86_64-apple-darwin" ;;
+        darwin-aarch64) target="aarch64-apple-darwin" ;;
+        windows-x86_64) target="x86_64-pc-windows-msvc"; ext=".exe"; archive_ext=".zip" ;;
+        *)
+            echo -e "${YELLOW}⚠ No pre-built binary for ${platform}. Building from source...${NC}"
+            install_from_source
+            return
+            ;;
+    esac
 
-    local filename="veloserve-${version}-${platform}${archive_ext}"
+    local filename="veloserve-${version}-${target}${archive_ext}"
     local download_url="https://github.com/${GITHUB_REPO}/releases/download/${version}/${filename}"
 
     echo -e "${BLUE}→ Downloading from: ${download_url}${NC}"
 
     # Download
     if command -v curl &> /dev/null; then
-        curl -sSL -o "${tmp_dir}/${filename}" "${download_url}" || {
+        curl -fsSL -o "${tmp_dir}/${filename}" "${download_url}" || {
             echo -e "${YELLOW}⚠ Pre-built binary not found. Trying to build from source...${NC}"
             install_from_source
             return
@@ -113,6 +115,13 @@ install_veloserve() {
         unzip -q "${filename}"
     else
         tar -xzf "${filename}"
+    fi
+
+    # A system older than the one the binary was built on cannot run it.
+    if ! "./veloserve${ext}" --version &> /dev/null; then
+        echo -e "${YELLOW}⚠ The pre-built binary does not run on this system. Building from source...${NC}"
+        install_from_source
+        return
     fi
 
     # Install binary
@@ -224,7 +233,7 @@ main() {
         echo -e "${BLUE}→ Fetching latest version...${NC}"
         version=$(get_latest_version)
         if [ -z "${version}" ]; then
-            version="v1.0.5"  # Fallback
+            version="v1.0.6"  # Fallback
         fi
     else
         version="${VERSION}"

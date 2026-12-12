@@ -12,21 +12,21 @@ Download pre-built binaries from [GitHub Releases](https://github.com/veloserve/
 
 | Platform | Architecture | Download |
 |----------|-------------|----------|
-| Linux | x86_64 (glibc) | `veloserve-vX.X.X-linux-x86_64.tar.gz` |
-| Linux | x86_64 (AlmaLinux 9) | `veloserve-vX.X.X-linux-x86_64-almalinux9.tar.gz` |
-| Linux | ARM64 | `veloserve-vX.X.X-linux-aarch64.tar.gz` |
-| macOS | Intel (x86_64) | `veloserve-vX.X.X-darwin-x86_64.tar.gz` |
-| macOS | Apple Silicon (M1/M2/M3/M4) | `veloserve-vX.X.X-darwin-aarch64.tar.gz` |
-| Windows | x86_64 | `veloserve-vX.X.X-windows-x86_64.zip` |
+| Linux | x86_64 (glibc 2.34+: AlmaLinux 9, Debian 12, Ubuntu 22.04 or newer) | `veloserve-vX.X.X-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux | x86_64 with embedded PHP (Ubuntu 24.04) | `veloserve-vX.X.X-x86_64-unknown-linux-gnu-php-embed.tar.gz` |
+| Linux | ARM64 | `veloserve-vX.X.X-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS | Intel (x86_64) | `veloserve-vX.X.X-x86_64-apple-darwin.tar.gz` |
+| macOS | Apple Silicon | `veloserve-vX.X.X-aarch64-apple-darwin.tar.gz` |
+| Windows | x86_64 | `veloserve-vX.X.X-x86_64-pc-windows-msvc.zip` |
 
 ### Linux / macOS
 
 ```bash
 # Download (replace version and arch as needed)
-curl -LO https://github.com/veloserve/veloserve/releases/latest/download/veloserve-linux-x86_64.tar.gz
+curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
 
 # Extract
-tar -xzf veloserve-linux-x86_64.tar.gz
+tar -xzf veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
 
 # Install
 sudo mv veloserve /usr/local/bin/
