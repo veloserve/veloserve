@@ -10,6 +10,20 @@
 
 ### VeloServe server
 
+- **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised
+  in the docs but never offered in ALPN, and the TLS accept loop served every
+  connection as HTTP/1.1. The HTTPS listener now offers `h2` and `http/1.1`;
+  clients that send no ALPN extension still get HTTP/1.1. No configuration is
+  needed, and the plaintext listener stays HTTP/1.1 only.
+- HTTP/2 requests are routed, cached and passed to PHP by their `:authority`,
+  exactly like a `Host` header, and `Cookie` headers split by the client are
+  joined again before the cache and PHP see them. An HTTP/1.1 request with an
+  absolute URI is now handled the same way, so its authority wins over `Host`.
+- `keepalive_timeout` applies to HTTP/2: a connection with no open request for
+  that long is closed, so it cannot hold a `max_connections` slot forever. Each
+  HTTP/2 connection may carry at most 200 concurrent requests.
+- Ordinary HTTP/2 client disconnects are logged at debug level, not error.
+- Removed the unused cleartext `Server::run_h2`.
 - **Security: the `/api/v1/*` control API now requires a bearer token.** It was
   routed on path prefix alone and dispatched all eight of its routes without
   checking any credential, on the same public listener that serves customer
