@@ -24,6 +24,7 @@ pub mod apache_compat;
 pub mod cache;
 pub mod cli;
 pub mod config;
+mod local_client;
 pub mod php;
 pub mod server;
 pub mod vephp_protocol;

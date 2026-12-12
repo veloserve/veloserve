@@ -87,6 +87,54 @@ format = "combined"
 stdout = true
 ```
 
+## Listening on a Unix Socket
+
+To run VeloServe behind a reverse proxy on the same machine without opening a
+port, listen on a Unix domain socket:
+
+```toml
+[server]
+listen = "unix:/run/veloserve/http.sock"
+```
+
+`listen` also takes a list, for example to keep a TCP port as well:
+
+```toml
+[server]
+listen = ["127.0.0.1:8080", "unix:/run/veloserve/http.sock"]
+unix_socket_mode = "0660"
+```
+
+- The path must be absolute and its directory must exist. With systemd, add
+  `RuntimeDirectory=veloserve` to the service to create `/run/veloserve`.
+- `unix_socket_mode` sets the socket permissions in octal. The default `"0666"`
+  lets every local user connect, as they can to a TCP port on localhost.
+- A socket file left behind by a crash is replaced at startup. VeloServe refuses
+  to start if another process is using the socket or if the path is another kind
+  of file.
+- `listen_ssl` takes TCP addresses only. Let the proxy handle TLS.
+- PHP sees `REMOTE_ADDR` as `127.0.0.1`. The real client address is in whatever
+  header the proxy sets, such as `HTTP_X_REAL_IP`.
+- Not available on Windows.
+
+Nginx in front of VeloServe:
+
+```nginx
+location / {
+    proxy_pass http://unix:/run/veloserve/http.sock;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+To check it from the command line:
+
+```bash
+curl --unix-socket /run/veloserve/http.sock http://example.com/
+veloserve cache warm --deterministic --api unix:/run/veloserve/http.sock
+```
+
 ## Minimal Configuration
 
 ```toml

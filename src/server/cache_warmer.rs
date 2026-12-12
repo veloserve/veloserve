@@ -1,16 +1,13 @@
 use crate::config::{CacheConfig, Config, VirtualHostConfig};
+use crate::local_client;
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use http_body_util::{BodyExt, Empty};
 use hyper::{Method, Request};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -185,22 +182,22 @@ impl CacheWarmer {
     }
 
     async fn warm_once(&self, target: &WarmTarget) -> anyhow::Result<()> {
-        let origin = local_origin(&self.config.server.listen)?;
-        let uri = format!("{}{}", origin, target.path);
-
-        let connector = HttpConnector::new();
-        let client: Client<_, Empty<Bytes>> =
-            Client::builder(TokioExecutor::new()).build(connector);
+        let addr = self
+            .config
+            .server
+            .listen
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no listen address configured"))?;
         let request = Request::builder()
             .method(Method::GET)
-            .uri(uri)
+            .uri(target.path.as_str())
             .header("Host", &target.domain)
             .header("x-veloserve-cache-warm", "1")
-            .body(Empty::new())?;
+            .body(Empty::<Bytes>::new())?;
 
         let response = timeout(
             Duration::from_millis(self.cache_config.warm_request_timeout_ms),
-            client.request(request),
+            local_client::send(addr, request),
         )
         .await
         .map_err(|_| anyhow::anyhow!("warm request timeout"))??;
@@ -430,16 +427,6 @@ impl CacheWarmer {
             }
         })
     }
-}
-
-fn local_origin(listen: &str) -> anyhow::Result<String> {
-    let addr: SocketAddr = listen.parse()?;
-    let host = if addr.ip().is_unspecified() {
-        "127.0.0.1".to_string()
-    } else {
-        addr.ip().to_string()
-    };
-    Ok(format!("http://{}:{}", host, addr.port()))
 }
 
 fn discover_key_landing_paths(root: &str) -> Vec<String> {

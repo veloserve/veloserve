@@ -2,14 +2,12 @@
 //!
 //! Command-line interface tools for VeloServe management.
 
+use crate::local_client;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use clap::Subcommand;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -57,7 +55,7 @@ pub enum CacheCommand {
         #[arg(long)]
         deterministic: bool,
 
-        /// Internal API base URL
+        /// Server to contact: an http:// URL or unix:/path/to.sock
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         api: String,
 
@@ -215,7 +213,7 @@ pub fn handle_config_command(config_path: &Path, cmd: ConfigCommand) -> Result<(
 
             println!("\n=== Parsed Configuration ===\n");
             println!("[server]");
-            println!("  listen: {}", config.server.listen);
+            println!("  listen: {}", config.server.listen_display());
             println!(
                 "  listen_ssl: {}",
                 config.server.listen_ssl.as_deref().unwrap_or("disabled")
@@ -502,7 +500,6 @@ async fn trigger_cache_warm_api(
     strategy: Option<&str>,
     api_token: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let endpoint = format!("{}/api/v1/cache/warm", api_base.trim_end_matches('/'));
     let payload = json!({
         "urls": urls,
         "domain": domain,
@@ -510,17 +507,23 @@ async fn trigger_cache_warm_api(
         "strategy": strategy
     });
 
-    let connector = HttpConnector::new();
-    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
     let mut builder = Request::builder()
         .method(Method::POST)
-        .uri(endpoint)
+        .uri("/api/v1/cache/warm")
         .header("Content-Type", "application/json");
     if let Some(token) = api_token {
         builder = builder.header("Authorization", format!("Bearer {}", token));
     }
+    if api_base.starts_with("unix:") {
+        builder = builder.header("Host", "localhost");
+    }
     let request = builder.body(Full::new(Bytes::from(payload.to_string())))?;
-    let response = client.request(request).await?;
+    let response = if api_base.starts_with("unix:") {
+        let addr = api_base.parse().map_err(|e: String| anyhow!(e))?;
+        local_client::send(&addr, request).await?
+    } else {
+        local_client::send_tcp(api_base.trim_end_matches('/'), request).await?
+    };
     let status = response.status();
     let bytes = response.into_body().collect().await?.to_bytes();
     if !status.is_success() {

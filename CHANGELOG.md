@@ -10,6 +10,12 @@
 
 ### VeloServe server
 
+- **VeloServe can listen on Unix domain sockets** (#51), for use behind a local
+  reverse proxy without opening a port: `listen = "unix:/run/veloserve/http.sock"`.
+  `listen` also accepts a list, so TCP and Unix sockets can be used together, and
+  `unix_socket_mode` sets the socket permissions. Existing configurations are
+  unaffected. `veloserve cache warm --api` accepts `unix:` addresses too.
+- An invalid `listen` address is now reported by `veloserve config validate`.
 - `GET /api/v1/metrics` now reports the real number of requests served since process start in `requests_total`. It was previously hardcoded to `0`, so the field was structurally always wrong.
 - **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised
   in the docs but never offered in ALPN, and the TLS accept loop served every

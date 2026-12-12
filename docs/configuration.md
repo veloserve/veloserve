@@ -15,7 +15,15 @@ VeloServe uses TOML configuration files. Default location: `/etc/veloserve/velos
 # -----------------------------------------------------------------------------
 [server]
 # IP and port to listen on (required)
+# Also accepts a Unix domain socket, or a list to use several at once:
+#   listen = "unix:/run/veloserve/http.sock"
+#   listen = ["127.0.0.1:8080", "unix:/run/veloserve/http.sock"]
 listen = "0.0.0.0:8080"
+
+# Permissions of Unix sockets in `listen`, in octal. The default lets every
+# local user connect, as they can to a TCP port on localhost. With "0660", only
+# the user and group VeloServe runs as can connect.
+# unix_socket_mode = "0666"
 
 # HTTPS listener (optional, requires TLS config)
 # listen_ssl = "0.0.0.0:443"
@@ -24,7 +32,7 @@ listen = "0.0.0.0:8080"
 # Options: "auto" (uses CPU cores), or specific number like "4"
 workers = "auto"
 
-# Maximum concurrent connections, across the HTTP and HTTPS listeners combined.
+# Maximum concurrent connections, across all listeners combined.
 # At the limit the server stops accepting, leaving new connections in the
 # kernel backlog until a slot frees up. Each listener reserves one slot while
 # waiting for a connection, so keep this comfortably above the listener count.
