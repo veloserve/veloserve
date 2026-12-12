@@ -1,6 +1,6 @@
 //! Helpers shared by the integration tests.
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 
 use anyhow::{Context, Result};
 
@@ -26,7 +26,10 @@ pub fn reserve_local_addr() -> Result<SocketAddr> {
         .find(|addr| match UdpSocket::bind(addr) {
             Ok(claim) => {
                 std::mem::forget(claim);
-                TcpListener::bind(addr).is_ok()
+                // Looking for a server, rather than binding a listener to try:
+                // a process spawned by another test at that moment inherits the
+                // listener and keeps the port busy a little longer.
+                TcpStream::connect(addr).is_err()
             }
             Err(_) => false,
         })
