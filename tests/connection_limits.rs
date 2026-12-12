@@ -14,6 +14,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
+mod common;
+use common::reserve_local_addr;
+
 /// Keep-alive / header-read budget the test servers run with.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -225,12 +228,4 @@ async fn max_connections_bounds_concurrent_connections() -> Result<()> {
 
     let _ = hog.shutdown().await;
     Ok(())
-}
-
-/// Bind an ephemeral port, then release it so the server can claim it.
-fn reserve_local_addr() -> Result<SocketAddr> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind ephemeral port")?;
-    let addr = listener.local_addr().context("read local addr")?;
-    drop(listener);
-    Ok(addr)
 }
