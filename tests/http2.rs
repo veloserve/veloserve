@@ -31,7 +31,7 @@ const BIG_FILE_SIZE: usize = 16 * 1024 * 1024;
 /// Stands in for php-cgi and reports what the server passed to it.
 const FAKE_PHP: &str = r#"#!/bin/sh
 cat > /dev/null
-printf 'Content-Type: text/plain\r\n\r\n'
+printf 'Content-Type: text/html\r\n\r\n'
 printf 'host=%s\nuri=%s\ncookie=%s\nhttps=%s\n' "$HTTP_HOST" "$REQUEST_URI" "$HTTP_COOKIE" "$HTTPS"
 "#;
 
@@ -230,8 +230,12 @@ async fn split_session_cookie_keeps_a_page_out_of_the_cache() -> Result<()> {
     let url = "https://a.test/env.php";
     let private = get(&mut sender, url, &["theme=dark", "PHPSESSID=secret"]).await?;
     assert!(private.contains("secret"), "{private}");
-    let public = get(&mut sender, url, &[]).await?;
+    let public = get(&mut sender, url, &["theme=dark"]).await?;
     assert!(!public.contains("secret"), "{public}");
+
+    // The page is cacheable in itself, so it was the cookie that kept it out.
+    let response = send(&mut sender, Method::GET, url, &[]).await?;
+    assert_eq!(response.headers()["x-cache"], "HIT");
     Ok(())
 }
 
