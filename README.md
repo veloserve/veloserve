@@ -838,7 +838,7 @@ cargo bench
 
 ## 📄 License
 
-VeloServe is open source software licensed under the MIT License.
+VeloServe is open source software licensed under the [MIT License](LICENSE).
 
 ---
 
