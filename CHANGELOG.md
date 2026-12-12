@@ -10,6 +10,7 @@
 
 ### VeloServe server
 
+- `GET /api/v1/metrics` now reports the real number of requests served since process start in `requests_total`. It was previously hardcoded to `0`, so the field was structurally always wrong.
 - **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised
   in the docs but never offered in ALPN, and the TLS accept loop served every
   connection as HTTP/1.1. The HTTPS listener now offers `h2` and `http/1.1`;
