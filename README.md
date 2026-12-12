@@ -50,20 +50,20 @@ Don't want to compile? Download a pre-built binary for your platform:
 
 | Platform | Architecture | Download | Notes |
 |----------|--------------|----------|-------|
-| **Linux** | x86_64 | [veloserve-linux-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-unknown-linux-gnu.tar.gz) | Standard build (PHP-CGI) |
-| **Linux** | x86_64 | [veloserve-linux-x86_64-php-embed.tar.gz](https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-unknown-linux-gnu-php-embed.tar.gz) | **High-performance PHP SAPI** |
-| **Linux** | ARM64 | [veloserve-linux-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-aarch64-unknown-linux-gnu.tar.gz) | Raspberry Pi, AWS Graviton |
-| **macOS** | Intel | [veloserve-macos-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-apple-darwin.tar.gz) | Intel Macs |
-| **macOS** | Apple Silicon | [veloserve-macos-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-aarch64-apple-darwin.tar.gz) | M1/M2/M3 Macs |
-| **Windows** | x86_64 | [veloserve-windows-x86_64.zip](https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-pc-windows-msvc.zip) | Windows 10/11 |
+| **Linux** | x86_64 | [veloserve-linux-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz) | Standard build (PHP-CGI) |
+| **Linux** | x86_64 | [veloserve-linux-x86_64-php-embed.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu-php-embed.tar.gz) | **High-performance PHP SAPI** |
+| **Linux** | ARM64 | [veloserve-linux-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-aarch64-unknown-linux-gnu.tar.gz) | Raspberry Pi, AWS Graviton |
+| **macOS** | Intel | [veloserve-macos-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-apple-darwin.tar.gz) | Intel Macs |
+| **macOS** | Apple Silicon | [veloserve-macos-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-aarch64-apple-darwin.tar.gz) | M1/M2/M3 Macs |
+| **Windows** | x86_64 | [veloserve-windows-x86_64.zip](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-pc-windows-msvc.zip) | Windows 10/11 |
 
 ### Quick Start by Platform
 
 **Linux / macOS:**
 ```bash
 # Download and extract (example for Linux x86_64)
-curl -LO https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf veloserve-latest-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
 
 # Make executable and run
 chmod +x veloserve
@@ -76,7 +76,7 @@ chmod +x veloserve
 **Windows (PowerShell):**
 ```powershell
 # Download
-Invoke-WebRequest -Uri "https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-pc-windows-msvc.zip" -OutFile "veloserve.zip"
+Invoke-WebRequest -Uri "https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-pc-windows-msvc.zip" -OutFile "veloserve.zip"
 
 # Extract
 Expand-Archive -Path "veloserve.zip" -DestinationPath "."

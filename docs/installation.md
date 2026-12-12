@@ -27,10 +27,10 @@ Download pre-built binaries from [GitHub Releases](https://github.com/veloserve/
 
 ```bash
 # Download
-curl -LO https://github.com/veloserve/veloserve/releases/latest/download/veloserve-linux-x86_64.tar.gz
+curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
 
 # Extract
-tar -xzf veloserve-linux-x86_64.tar.gz
+tar -xzf veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
 
 # Install
 sudo mv veloserve /usr/local/bin/

@@ -9,20 +9,16 @@ Download the pre-built binary for your platform from [GitHub Releases](https://g
 === "AlmaLinux 9 / Rocky 9 / CloudLinux 9"
 
     ```bash
-    curl -LO https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-almalinux9.tar.gz
-    tar -xzf veloserve-latest-x86_64-almalinux9.tar.gz
+    curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
+    tar -xzf veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
     sudo mv veloserve /usr/local/bin/
     sudo chmod +x /usr/local/bin/veloserve
     ```
 
 === "AlmaLinux 8 / CentOS 8"
 
-    ```bash
-    curl -LO https://github.com/veloserve/veloserve/releases/latest/download/veloserve-latest-x86_64-unknown-linux-gnu.tar.gz
-    tar -xzf veloserve-latest-x86_64-unknown-linux-gnu.tar.gz
-    sudo mv veloserve /usr/local/bin/
-    sudo chmod +x /usr/local/bin/veloserve
-    ```
+    The pre-built binaries need glibc 2.34 or newer, which version 8 does not have.
+    [Build from source](../getting-started/installation.md) instead.
 
 Verify the installation:
 
