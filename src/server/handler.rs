@@ -1209,13 +1209,10 @@ impl RequestHandler {
 
         let host = host.split(':').next().unwrap_or(host);
 
-        for vhost in &self.config.virtualhost {
-            if vhost.domain == host || vhost.domain == "*" {
-                return (PathBuf::from(&vhost.root), Some(vhost));
-            }
+        match self.config.find_vhost(host) {
+            Some(vhost) => (PathBuf::from(&vhost.root), Some(vhost)),
+            None => (PathBuf::from("/var/www/html"), None),
         }
-
-        (PathBuf::from("/var/www/html"), None)
     }
 
     /// Resolve a request path to a file system path inside `doc_root`.

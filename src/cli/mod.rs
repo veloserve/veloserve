@@ -3,7 +3,8 @@
 //! Command-line interface tools for VeloServe management.
 
 use crate::local_client;
-use anyhow::{anyhow, Result};
+use crate::pid_file;
+use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use clap::Subcommand;
 use http_body_util::{BodyExt, Full};
@@ -11,6 +12,7 @@ use hyper::{Method, Request};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 // Unix-specific imports for signal handling
 #[cfg(unix)]
@@ -71,7 +73,11 @@ pub enum ConfigCommand {
     /// Validate configuration file
     Validate,
     /// Reload configuration (sends SIGHUP to running server)
-    Reload,
+    Reload {
+        /// Signal this process instead of the one in the PID file
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i32::MAX as i64))]
+        pid: Option<u32>,
+    },
     /// Test configuration and show parsed result
     Test,
     /// Show default configuration
@@ -169,7 +175,11 @@ pub async fn handle_cache_command(cmd: CacheCommand) -> Result<()> {
 }
 
 /// Handle configuration commands
-pub fn handle_config_command(config_path: &Path, cmd: ConfigCommand) -> Result<()> {
+pub fn handle_config_command(
+    config_path: &Path,
+    pid_file: &Path,
+    cmd: ConfigCommand,
+) -> Result<()> {
     match cmd {
         ConfigCommand::Validate => {
             println!("Validating configuration: {:?}", config_path);
@@ -189,17 +199,28 @@ pub fn handle_config_command(config_path: &Path, cmd: ConfigCommand) -> Result<(
                 }
             }
         }
-        ConfigCommand::Reload => {
-            println!("Reloading configuration...");
+        ConfigCommand::Reload { pid } => {
             #[cfg(unix)]
             {
-                send_signal_to_server(Signal::SIGHUP)?;
-                println!("Configuration reload signal sent.");
+                // The server would refuse a broken file too, but only its log
+                // would say so.
+                if config_path.exists() {
+                    crate::config::Config::load(config_path)
+                        .context("not reloading, the configuration is invalid")?;
+                }
+                let pid = match pid {
+                    Some(pid) => pid as i32,
+                    None => find_server(pid_file)?,
+                };
+                send_signal(pid, Signal::SIGHUP)?;
+                println!("Reload requested; the server log shows the result.");
             }
             #[cfg(windows)]
             {
-                println!("Configuration reload not supported on Windows yet.");
-                println!("Please restart the server manually.");
+                let _ = (pid, pid_file);
+                return Err(anyhow!(
+                    "reloading is not supported on Windows, restart the server instead"
+                ));
             }
         }
         ConfigCommand::Test => {
@@ -376,58 +397,47 @@ warm_batch_size = 64
 }
 
 /// Stop the running server
-pub fn stop_server() -> Result<()> {
+pub fn stop_server(pid_file: &Path) -> Result<()> {
     println!("Stopping VeloServe...");
+    let pid = find_server(pid_file)?;
     #[cfg(unix)]
-    {
-        send_signal_to_server(Signal::SIGTERM)?;
-        println!("Stop signal sent.");
-    }
+    send_signal(pid, Signal::SIGTERM)?;
     #[cfg(windows)]
     {
-        // On Windows, we try to terminate the process
-        let pid_file = "veloserve.pid";
-        if Path::new(pid_file).exists() {
-            let pid = fs::read_to_string(pid_file)?;
-            let pid: u32 = pid.trim().parse()?;
-            println!("Attempting to stop process {}...", pid);
-            // Use taskkill on Windows
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .output();
-            let _ = fs::remove_file(pid_file);
-            println!("Stop signal sent.");
-        } else {
-            println!("Server not running (no PID file).");
+        let killed = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .status()?;
+        if !killed.success() {
+            return Err(anyhow!("taskkill could not stop process {}", pid));
         }
+        std::fs::remove_file(pid_file)?;
     }
+    println!("Stop signal sent.");
     Ok(())
 }
 
+/// Wait for a server that was told to stop to release its ports
+pub fn wait_until_stopped(pid_file: &Path) -> Result<()> {
+    for _ in 0..100 {
+        if running_pid(pid_file)?.is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!("the server did not stop within 10 seconds"))
+}
+
 /// Show server status
-pub fn show_status() -> Result<()> {
+pub fn show_status(pid_file: &Path) -> Result<()> {
     println!("VeloServe Status");
     println!("================");
 
-    // Check if PID file exists (different paths for Unix/Windows)
-    #[cfg(unix)]
-    let pid_file = "/var/run/veloserve.pid";
-    #[cfg(windows)]
-    let pid_file = "veloserve.pid";
-
-    if Path::new(pid_file).exists() {
-        let pid = fs::read_to_string(pid_file)?;
-        let pid: i32 = pid.trim().parse()?;
-
-        // Check if process is running
-        if is_process_running(pid) {
+    match running_pid(pid_file)? {
+        Some(pid) => {
             println!("Status: Running");
             println!("PID: {}", pid);
-        } else {
-            println!("Status: Not running (stale PID file)");
         }
-    } else {
-        println!("Status: Not running");
+        None => println!("Status: Not running"),
     }
 
     Ok(())
@@ -441,40 +451,23 @@ fn send_management_command(cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Send a signal to the running server (Unix only)
+fn running_pid(pid_file: &Path) -> Result<Option<i32>> {
+    pid_file::running_pid(pid_file).with_context(|| format!("cannot use {}", pid_file.display()))
+}
+
+fn find_server(pid_file: &Path) -> Result<i32> {
+    running_pid(pid_file)?.ok_or_else(|| {
+        anyhow!(
+            "no running server found through {} (see --pid-file)",
+            pid_file.display()
+        )
+    })
+}
+
 #[cfg(unix)]
-fn send_signal_to_server(signal: Signal) -> Result<()> {
-    let pid_file = "/var/run/veloserve.pid";
-
-    if !Path::new(pid_file).exists() {
-        return Err(anyhow!("Server not running (no PID file)"));
-    }
-
-    let pid = fs::read_to_string(pid_file)?;
-    let pid: i32 = pid.trim().parse()?;
-
+fn send_signal(pid: i32, signal: Signal) -> Result<()> {
     nix::sys::signal::kill(Pid::from_raw(pid), signal)
-        .map_err(|e| anyhow!("Failed to send signal: {}", e))?;
-
-    Ok(())
-}
-
-/// Check if a process is running
-#[cfg(unix)]
-fn is_process_running(pid: i32) -> bool {
-    Path::new(&format!("/proc/{}", pid)).exists()
-}
-
-/// Check if a process is running (Windows)
-#[cfg(windows)]
-fn is_process_running(pid: i32) -> bool {
-    // On Windows, try to open the process
-    use std::process::Command;
-    Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {}", pid)])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
-        .unwrap_or(false)
+        .with_context(|| format!("cannot signal process {}", pid))
 }
 
 fn read_warm_urls_from_file(file_path: &str) -> Result<Vec<String>> {

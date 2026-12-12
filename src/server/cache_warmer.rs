@@ -5,6 +5,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use http_body_util::{BodyExt, Empty};
 use hyper::{Method, Request};
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Semaphore};
+use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
@@ -55,12 +57,14 @@ struct WarmStats {
 }
 
 pub struct CacheWarmer {
-    config: Arc<Config>,
+    /// Replaced on reload as long as the `[cache]` settings stay the same.
+    config: RwLock<Arc<Config>>,
     cache_config: CacheConfig,
     sender: mpsc::Sender<WarmTarget>,
     pending: DashMap<String, u64>,
     stats: WarmStats,
     started: AtomicBool,
+    tasks: Mutex<Vec<AbortHandle>>,
 }
 
 impl CacheWarmer {
@@ -70,15 +74,29 @@ impl CacheWarmer {
 
         let warmer = Arc::new(Self {
             cache_config: config.cache.clone(),
-            config,
+            config: RwLock::new(config),
             sender,
             pending: DashMap::new(),
             stats: WarmStats::default(),
             started: AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
         });
 
         warmer.clone().spawn_dispatcher(receiver);
         warmer
+    }
+
+    /// Use the sites and addresses of a reloaded configuration.
+    pub fn set_config(&self, config: Arc<Config>) {
+        *self.config.write() = config;
+    }
+
+    /// End the background tasks. They keep the warmer alive, so it has to be
+    /// stopped explicitly once another one takes over.
+    pub fn stop(&self) {
+        for task in self.tasks.lock().drain(..) {
+            task.abort();
+        }
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -94,7 +112,7 @@ impl CacheWarmer {
         let schedule_secs = self.cache_config.warm_schedule_secs;
         if schedule_secs > 0 {
             let warmer = self.clone();
-            tokio::spawn(async move {
+            let schedule = tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(schedule_secs));
                 loop {
                     interval.tick().await;
@@ -103,12 +121,14 @@ impl CacheWarmer {
                     }
                 }
             });
+            self.tasks.lock().push(schedule.abort_handle());
             info!("cache warmer schedule enabled every {}s", schedule_secs);
         }
     }
 
     fn spawn_dispatcher(self: Arc<Self>, mut receiver: mpsc::Receiver<WarmTarget>) {
-        tokio::spawn(async move {
+        let warmer = self.clone();
+        let dispatcher = tokio::spawn(async move {
             let concurrency = self.cache_config.warm_max_concurrency.max(1);
             let limiter = Arc::new(Semaphore::new(concurrency));
 
@@ -125,6 +145,7 @@ impl CacheWarmer {
                 });
             }
         });
+        warmer.tasks.lock().push(dispatcher.abort_handle());
     }
 
     async fn process_target(&self, target: WarmTarget) {
@@ -182,8 +203,8 @@ impl CacheWarmer {
     }
 
     async fn warm_once(&self, target: &WarmTarget) -> anyhow::Result<()> {
-        let addr = self
-            .config
+        let config = self.config.read().clone();
+        let addr = config
             .server
             .listen
             .first()
@@ -217,7 +238,8 @@ impl CacheWarmer {
 
     pub async fn enqueue_deterministic(&self, trigger: &str) -> anyhow::Result<serde_json::Value> {
         let mut targets = Vec::new();
-        for vhost in &self.config.virtualhost {
+        let config = self.config.read().clone();
+        for vhost in &config.virtualhost {
             targets.extend(self.deterministic_targets_for_vhost(vhost));
         }
 
@@ -384,12 +406,13 @@ impl CacheWarmer {
     }
 
     fn default_domain(&self) -> Option<String> {
-        self.config
+        let config = self.config.read();
+        config
             .virtualhost
             .iter()
             .find(|v| v.domain != "*")
             .map(|v| v.domain.clone())
-            .or_else(|| self.config.virtualhost.first().map(|v| v.domain.clone()))
+            .or_else(|| config.virtualhost.first().map(|v| v.domain.clone()))
     }
 
     pub fn stats_json(&self) -> serde_json::Value {

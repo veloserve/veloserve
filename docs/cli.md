@@ -139,7 +139,9 @@ Reload configuration without restart (graceful).
 veloserve config reload
 ```
 
-Sends SIGHUP to reload configuration.
+Sends SIGHUP to the running server. The file is checked first; if it is invalid, the command fails and nothing is
+reloaded. The running server is found through the PID file (`--pid-file`), or
+given with `--pid`.
 
 ### cache
 

@@ -146,6 +146,15 @@ fn load_certified_key(
     Ok(CertifiedKey::new(certs, signing_key))
 }
 
+/// Whether the configuration asks for HTTPS, working certificates or not.
+pub fn is_configured(config: &Config) -> bool {
+    let vhost_cert = |v: &crate::config::VirtualHostConfig| {
+        v.ssl_certificate.is_some() && v.ssl_certificate_key.is_some()
+    };
+    config.server.listen_ssl.is_some()
+        && (config.ssl.is_some() || config.virtualhost.iter().any(vhost_cert))
+}
+
 pub fn can_enable_tls(config: &Config) -> bool {
     if config.server.listen_ssl.is_none() {
         return false;

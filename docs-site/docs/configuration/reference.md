@@ -176,7 +176,7 @@ veloserve config test --config /etc/veloserve/veloserve.toml
 
 ## Reloading Configuration
 
-Apply config changes without restarting:
+Apply config changes without restarting or dropping connections:
 
 ```bash
 # Via CLI
@@ -188,3 +188,22 @@ systemctl reload veloserve
 # Via signal
 kill -HUP $(pidof veloserve)
 ```
+
+`systemctl reload` needs this line in the `[Service]` section of the unit:
+
+```ini
+ExecReload=/usr/local/bin/veloserve --config /etc/veloserve/veloserve.toml config reload --pid $MAINPID
+```
+
+A reload applies the whole file: virtual hosts, API tokens, limits, cache and PHP
+settings, and listen addresses. Certificates are read from disk again even if
+their paths did not change. Cached pages are dropped only for virtual hosts
+whose settings changed; changing `[cache]` starts with an empty in-memory cache.
+
+If the new configuration is invalid, or a listen address, PHP or the
+certificates do not work, the server logs the reason and keeps running on the
+old configuration.
+
+Two changes need a restart: `[php]` when `mode = "embed"`, and moving to a
+listen address that overlaps the current one, such as from `0.0.0.0:80` to
+`127.0.0.1:80`. Reloading is not available on Windows.

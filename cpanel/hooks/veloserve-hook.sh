@@ -35,6 +35,11 @@ EVENT=$(echo "$EVENT_DATA" | python3 -c "import sys,json; d=json.load(sys.stdin)
 log "Event: $EVENT"
 
 reload_veloserve() {
+    # Restarting on a broken config would take the server down.
+    if ! /usr/local/bin/veloserve --config "$VELOSERVE_CONFIG" config validate >/dev/null 2>&1; then
+        log "ERROR: $VELOSERVE_CONFIG is invalid, not reloading"
+        return
+    fi
     if systemctl is-active --quiet veloserve 2>/dev/null; then
         systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null
         log "Reloaded"

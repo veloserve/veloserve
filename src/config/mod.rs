@@ -161,6 +161,13 @@ impl Config {
         Ok(())
     }
 
+    /// The site serving `host`: the first entry that names it or is `*`
+    pub fn find_vhost(&self, host: &str) -> Option<&VirtualHostConfig> {
+        self.virtualhost
+            .iter()
+            .find(|vhost| vhost.domain == host || vhost.domain == "*")
+    }
+
     /// Get the number of worker threads
     pub fn worker_threads(&self) -> usize {
         match self.server.workers.as_str() {
@@ -350,7 +357,7 @@ fn default_max_body_size() -> String {
 }
 
 /// PHP configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhpConfig {
     /// PHP execution mode: "cgi", "socket" (vephp), or "embed"
     #[serde(default = "default_php_mode")]
@@ -465,7 +472,7 @@ fn default_true() -> bool {
 }
 
 /// Cache configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheConfig {
     /// Enable caching
     #[serde(default = "default_true")]
@@ -692,7 +699,7 @@ fn parse_tls_version(raw: &str) -> Option<TlsVersion> {
 }
 
 /// Virtual host configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VirtualHostConfig {
     /// Domain name
     pub domain: String,
@@ -764,7 +771,7 @@ fn default_index_files() -> Vec<String> {
 }
 
 /// Virtual host cache configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VHostCacheConfig {
     /// Enable caching for this vhost
     #[serde(default = "default_true")]

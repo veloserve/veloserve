@@ -158,7 +158,14 @@ sub sync_tokens_to_config {
     open my $fh, '>', $VELOSERVE_CONFIG or return;
     print $fh $config;
     close $fh;
-    system("systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null");
+    reload_veloserve();
+}
+
+# Apply the configuration file. Returns false if that failed. A broken file is
+# never applied: restarting on it would take the server down.
+sub reload_veloserve {
+    return 0 if system("/usr/local/bin/veloserve --config '$VELOSERVE_CONFIG' config validate >/dev/null 2>&1") != 0;
+    return system("systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null") == 0;
 }
 
 sub mask_token {
@@ -1004,8 +1011,11 @@ sub api_restart {
 }
 
 sub api_reload {
-    my $r = system("systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null");
-    print encode_json({ success => 1, message => 'Configuration reloaded' });
+    if (reload_veloserve()) {
+        print encode_json({ success => 1, message => 'Configuration reloaded' });
+    } else {
+        print encode_json({ success => 0, message => 'Not reloaded: the configuration is invalid or the server did not start' });
+    }
 }
 
 sub api_switch_veloserve {
@@ -1035,7 +1045,7 @@ sub api_vhost_delete {
         "out = [b for b in blocks if 'domain = \"' + target + '\"' not in b]\n" .
         "with open(cfg, 'w') as f: f.write(''.join(out))\n" .
         "PYEOF\n");
-    system("systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null");
+    reload_veloserve();
     print encode_json({ success => 1, message => "Removed virtual host: $domain" });
 }
 
@@ -1050,7 +1060,8 @@ sub api_cache_purge {
     if (-d '/var/cache/veloserve') {
         system("rm -rf /var/cache/veloserve/* 2>/dev/null");
     }
-    system("systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null");
+    # Only a restart clears the in-memory cache; a reload keeps it.
+    system("systemctl restart veloserve 2>/dev/null");
     print encode_json({ success => 1, message => 'Cache purged successfully' });
 }
 
@@ -1071,8 +1082,11 @@ sub api_config_save {
     print $fh $content;
     close $fh;
 
-    system("systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null");
-    print encode_json({ success => 1, message => "Configuration saved and reloaded (backup: .bak.$ts)" });
+    if (reload_veloserve()) {
+        print encode_json({ success => 1, message => "Configuration saved and reloaded (backup: .bak.$ts)" });
+    } else {
+        print encode_json({ success => 0, message => "Configuration saved but NOT applied: it is invalid or the server did not start (backup: .bak.$ts)" });
+    }
 }
 
 sub api_php_switch {
@@ -1108,7 +1122,7 @@ sub api_php_switch {
     print $fh $config;
     close $fh;
 
-    system("systemctl reload veloserve 2>/dev/null || systemctl restart veloserve 2>/dev/null");
+    reload_veloserve();
     print encode_json({ success => 1, message => "Switched to EA-PHP $label ($binary)" });
 }
 

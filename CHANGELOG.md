@@ -15,6 +15,17 @@
   `listen` also accepts a list, so TCP and Unix sockets can be used together, and
   `unix_socket_mode` sets the socket permissions. Existing configurations are
   unaffected. `veloserve cache warm --api` accepts `unix:` addresses too.
+- **Configuration reload works** (#52). `SIGHUP`, `systemctl reload` and
+  `veloserve config reload` apply the changed configuration, including virtual
+  hosts, certificates, PHP settings and listen addresses, without dropping
+  connections. Cached pages of changed virtual hosts are dropped. A
+  configuration that is invalid or does not work is logged and the server keeps
+  the old one. Previously `SIGHUP` ended the server.
+- The server now writes a PID file (`--pid-file`, default
+  `/var/run/veloserve.pid`). `veloserve stop`, `restart`, `status` and
+  `config reload` depend on it and never found a running server before.
+- cPanel: an invalid configuration is no longer applied by restarting the
+  server, which took it down. The WHM editor reports it instead.
 - An invalid `listen` address is now reported by `veloserve config validate`.
 - `GET /api/v1/metrics` now reports the real number of requests served since process start in `requests_total`. It was previously hardcoded to `0`, so the field was structurally always wrong.
 - **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised
