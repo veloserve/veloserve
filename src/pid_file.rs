@@ -21,7 +21,7 @@ pub const DEFAULT_PATH: &str = if cfg!(windows) {
 /// PID, which may belong to an unrelated process by then.
 ///
 /// Windows locks also block reading, so there the file is written without one.
-pub struct PidFile(#[allow(dead_code)] File);
+pub struct PidFile(#[cfg_attr(windows, allow(dead_code))] File);
 
 impl PidFile {
     /// Write this process's PID. Fails if another running server owns the file.
@@ -45,6 +45,15 @@ impl PidFile {
     }
 }
 
+/// Closing the file is not enough to release the lock: a child process that is just being started
+/// holds a copy of the file until it runs its own program. Unlocking releases it for both.
+#[cfg(unix)]
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// PID of the server that owns the file, or `None` if it is not running.
 ///
 /// On Windows the PID may be left over from a server that has ended.
@@ -56,7 +65,10 @@ pub fn running_pid(path: &Path) -> io::Result<Option<i32>> {
     };
     #[cfg(unix)]
     match file.try_lock_shared() {
-        Ok(()) => return Ok(None),
+        Ok(()) => {
+            file.unlock()?;
+            return Ok(None);
+        }
         Err(TryLockError::WouldBlock) => {}
         Err(TryLockError::Error(e)) => return Err(e),
     }
