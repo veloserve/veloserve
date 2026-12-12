@@ -14,7 +14,7 @@ VeloPanel is a lightweight, high-performance web hosting control panel powered b
 | **PHP Management** | Multi-version PHP support, CGI/FPM mode switching per account |
 | **Backup System** | Full account backups with S3 and SFTP remote target support |
 | **System Monitoring** | CPU, RAM, disk, load average, VeloServe service status |
-| **License Tiers** | Community (free, 5 accounts / 10 domains), Pro, Business |
+| **License Tiers** | Community (free, 1 account / 1 domain), Pro, Business |
 
 ## Architecture
 
@@ -52,9 +52,9 @@ VeloPanel (:7070)
 
 | Tier | Accounts | Domains | Backups | PHP Modes | Price |
 |---|---|---|---|---|---|
-| **Community** | 5 | 10 | Local only | CGI, FPM | Free |
-| **Pro** | 50 | Unlimited | S3 / SFTP | + LSAPI | $9.99/mo |
+| **Community** | 1 | 1 | Local only | CGI, FPM | Free |
+| **Pro** | Up to 10 | Up to 25 | S3 / SFTP | + LSAPI | $9.99/mo |
 | **Business** | Unlimited | Unlimited | Full | All modes | $24.99/mo |
 
 !!! tip "Getting Started"
-    Head to the [Installation Guide](installation.md) to get VeloPanel running in under 5 minutes, or jump straight to the [API Reference](api-reference.md) if you want to automate everything via scripts.
+    Head to the [Installation Guide](installation.md) for availability and setup, or jump straight to the [API Reference](api-reference.md) if you want to automate everything via scripts.
