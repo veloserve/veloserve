@@ -1001,7 +1001,12 @@ impl CacheManager {
     pub async fn purge_all(&self) {
         info!("Purging all cache entries");
 
-        self.l1_cache.clear();
+        self.l1_cache.retain(|_, entry| {
+            self.stats
+                .size_bytes
+                .fetch_sub(entry.data.len() as u64, Ordering::Relaxed);
+            false
+        });
         self.tag_index.clear();
 
         {
@@ -1009,7 +1014,6 @@ impl CacheManager {
             lru.clear();
         }
 
-        self.stats.size_bytes.store(0, Ordering::Relaxed);
         self.stats.l1.evictions.fetch_add(1, Ordering::Relaxed);
 
         if let Some(l2) = &self.l2_cache {
@@ -1112,25 +1116,28 @@ impl CacheManager {
 
     async fn write_l1(&self, key: &str, entry: CacheEntry) {
         let entry_size = entry.data.len() as u64;
-        if let Some(previous) = self.l1_cache.get(key) {
+        // Count an entry before it is visible and only subtract entries that
+        // were actually taken out of the map. Concurrent writes and purges of
+        // the same key can then never subtract more than was added.
+        let used = self
+            .stats
+            .size_bytes
+            .fetch_add(entry_size, Ordering::Relaxed);
+        if used + entry_size > self.max_memory {
+            self.evict_lru(entry_size).await;
+        }
+
+        if let Some(previous) = self.l1_cache.insert(key.to_string(), entry) {
             self.stats
                 .size_bytes
                 .fetch_sub(previous.data.len() as u64, Ordering::Relaxed);
         }
-        if self.stats.size_bytes.load(Ordering::Relaxed) + entry_size > self.max_memory {
-            self.evict_lru().await;
-        }
-
-        self.l1_cache.insert(key.to_string(), entry);
 
         {
             let mut lru = self.l1_lru.lock();
             lru.put(key.to_string(), ());
         }
 
-        self.stats
-            .size_bytes
-            .fetch_add(entry_size, Ordering::Relaxed);
         self.stats.l1.writes.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1143,9 +1150,10 @@ impl CacheManager {
         }
     }
 
-    async fn evict_lru(&self) {
+    /// Make room for an entry of `incoming` bytes, which is already counted.
+    async fn evict_lru(&self, incoming: u64) {
         let mut evicted = 0;
-        let target = self.max_memory * 8 / 10;
+        let target = self.max_memory * 8 / 10 + incoming;
 
         while self.stats.size_bytes.load(Ordering::Relaxed) > target {
             let key_to_evict = {
@@ -1983,5 +1991,40 @@ mod tests {
             let (key, body) = handle.await.unwrap();
             assert_eq!(cache.get(&key).await, Some(body));
         }
+    }
+
+    /// Storing, replacing and purging one page at the same time must leave the
+    /// size counter equal to what is stored. It once went below zero, which
+    /// made the cache look full forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_writes_and_purges_keep_the_size_exact() {
+        let config = CacheConfig {
+            l2_enabled: false,
+            ..CacheConfig::default()
+        };
+        let cache = Arc::new(CacheManager::new(&config));
+
+        let tasks: Vec<_> = (0..8)
+            .map(|task| {
+                let cache = cache.clone();
+                tokio::spawn(async move {
+                    for round in 0..2_000 {
+                        match (task + round) % 8 {
+                            0 => cache.remove("page").await,
+                            1 => cache.purge_all().await,
+                            size => cache.set("page", vec![0; size * 100], "", vec![]).await,
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.expect("cache operation panicked");
+        }
+
+        let stored: usize = cache.l1_cache.iter().map(|entry| entry.data.len()).sum();
+        let counted = cache.stats.size_bytes.load(Ordering::Relaxed);
+        assert_eq!(counted, stored as u64);
     }
 }
