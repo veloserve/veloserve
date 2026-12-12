@@ -66,6 +66,55 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
 }
 
 /// Types of PHP requests
+/// Async [`read_frame`], for the VeloServe side of the socket.
+pub async fn read_frame_async<R>(reader: &mut R) -> io::Result<Option<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut length_bytes = [0u8; 4];
+    match reader.read_exact(&mut length_bytes).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+
+    let length = u32::from_be_bytes(length_bytes);
+    if length == 0 || length > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {length} outside 1..={MAX_FRAME_BYTES}"),
+        ));
+    }
+
+    let mut payload = vec![0u8; length as usize];
+    reader.read_exact(&mut payload).await?;
+    Ok(Some(payload))
+}
+
+/// Async [`write_frame`], for the VeloServe side of the socket.
+pub async fn write_frame_async<W>(writer: &mut W, payload: &[u8]) -> io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let length = u32::try_from(payload.len())
+        .ok()
+        .filter(|len| *len <= MAX_FRAME_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("frame of {} bytes exceeds {MAX_FRAME_BYTES}", payload.len()),
+            )
+        })?;
+
+    writer.write_all(&length.to_be_bytes()).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum RequestType {
     /// Execute a PHP script
@@ -219,6 +268,39 @@ impl PhpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn async_frames_interoperate_with_sync_frames() {
+        // Client (async) writes, worker (sync) reads.
+        let mut wire = Vec::new();
+        write_frame_async(&mut wire, b"request")
+            .await
+            .expect("write");
+        assert_eq!(
+            read_frame(&mut wire.as_slice()).expect("read").as_deref(),
+            Some(&b"request"[..])
+        );
+
+        // Worker (sync) writes, client (async) reads.
+        let mut wire = Vec::new();
+        write_frame(&mut wire, b"response").expect("write");
+        assert_eq!(
+            read_frame_async(&mut wire.as_slice())
+                .await
+                .expect("read")
+                .as_deref(),
+            Some(&b"response"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn async_read_rejects_an_oversized_length() {
+        let frame = (MAX_FRAME_BYTES + 1).to_be_bytes().to_vec();
+        let error = read_frame_async(&mut frame.as_slice())
+            .await
+            .expect_err("must reject");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn round_trips_a_frame() {
