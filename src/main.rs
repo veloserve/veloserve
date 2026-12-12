@@ -114,7 +114,7 @@ async fn start_server(config_path: &PathBuf, foreground: bool) -> anyhow::Result
 
     info!(
         "Server configured to listen on {} (HTTP) and {} (HTTPS)",
-        config.server.listen,
+        config.server.listen_display(),
         config.server.listen_ssl.as_deref().unwrap_or("disabled")
     );
 

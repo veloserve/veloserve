@@ -4,6 +4,7 @@
 
 mod cache_warmer;
 mod handler;
+mod listener;
 mod router;
 mod static_files;
 pub mod tls;
@@ -14,11 +15,12 @@ pub use router::Router;
 pub use static_files::StaticFileHandler;
 
 use crate::cache::CacheManager;
-use crate::config::Config;
+use crate::config::{Config, ListenAddr};
 use crate::php::{ConnectionInfo, PhpPool};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
+use futures::future::{join_all, BoxFuture};
 use http_body_util::Full;
 use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
@@ -26,6 +28,7 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use listener::Accept;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,9 +63,10 @@ impl Server {
 
     /// Run the server (HTTP + optional HTTPS)
     pub async fn run(&self) -> Result<()> {
-        let addr: SocketAddr = self.config.server.listen.parse()?;
-
-        info!("Starting VeloServe on {}", addr);
+        info!(
+            "Starting VeloServe on {}",
+            self.config.server.listen_display()
+        );
 
         if self.config.php.enable {
             info!(
@@ -95,8 +99,32 @@ impl Server {
             }
         );
 
-        let http_listener = TcpListener::bind(addr).await?;
-        info!("Server listening on http://{}", addr);
+        let mut http_loops: Vec<BoxFuture<'_, ()>> = Vec::new();
+        for addr in &self.config.server.listen {
+            let failed = || format!("cannot listen on {addr}");
+            match addr {
+                ListenAddr::Tcp(tcp) => {
+                    let listener = TcpListener::bind(tcp).await.with_context(failed)?;
+                    info!("Server listening on http://{}", tcp);
+                    http_loops.push(Box::pin(self.accept_http_loop(listener, limiter.clone())));
+                }
+                #[cfg(unix)]
+                ListenAddr::Unix(path) => {
+                    let mode = self
+                        .config
+                        .server
+                        .unix_socket_mode_bits()
+                        .context("invalid unix_socket_mode")?;
+                    let listener = listener::bind_unix(path, mode).await.with_context(failed)?;
+                    info!("Server listening on {} (mode {:04o})", addr, mode);
+                    http_loops.push(Box::pin(self.accept_http_loop(listener, limiter.clone())));
+                }
+                #[cfg(not(unix))]
+                ListenAddr::Unix(_) => {
+                    anyhow::bail!("{}: not supported on this platform", failed())
+                }
+            }
+        }
 
         // Start HTTPS listener if configured and certs are available
         let tls_handle = if tls::can_enable_tls(&self.config) {
@@ -142,8 +170,8 @@ impl Server {
             None
         };
 
-        // HTTP accept loop (runs forever)
-        self.accept_http_loop(http_listener, limiter).await;
+        // HTTP accept loops (run forever)
+        join_all(http_loops).await;
 
         if let Some(h) = tls_handle {
             h.abort();
@@ -151,7 +179,7 @@ impl Server {
         Ok(())
     }
 
-    async fn accept_http_loop(&self, listener: TcpListener, limiter: Arc<Semaphore>) {
+    async fn accept_http_loop<L: Accept>(&self, listener: L, limiter: Arc<Semaphore>) {
         loop {
             // Take the permit before accepting. At the limit we stop pulling
             // sockets off the accept queue, so excess connections cost us

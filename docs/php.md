@@ -249,6 +249,10 @@ terminate TLS at a proxy in front of VeloServe, the PHP application must read
 `HTTP_X_FORWARDED_PROTO` itself (in WordPress, by setting `$_SERVER['HTTPS']` in
 `wp-config.php`) — `HTTPS` will report the VeloServe-facing connection.
 
+The same applies when the proxy connects through a Unix socket. Such a
+connection has no client address, so `REMOTE_ADDR` is `127.0.0.1`, as it is for a
+proxy connecting to a TCP port on localhost.
+
 ## Clean URLs / PATH_INFO
 
 VeloServe supports clean URLs like WordPress/Laravel:

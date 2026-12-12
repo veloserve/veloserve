@@ -10,6 +10,12 @@
 
 ### VeloServe server
 
+- **VeloServe can listen on Unix domain sockets** (#51), for use behind a local
+  reverse proxy without opening a port: `listen = "unix:/run/veloserve/http.sock"`.
+  `listen` also accepts a list, so TCP and Unix sockets can be used together, and
+  `unix_socket_mode` sets the socket permissions. Existing configurations are
+  unaffected. `veloserve cache warm --api` accepts `unix:` addresses too.
+- An invalid `listen` address is now reported by `veloserve config validate`.
 - **Security: the `/api/v1/*` control API now requires a bearer token.** It was
   routed on path prefix alone and dispatched all eight of its routes without
   checking any credential, on the same public listener that serves customer

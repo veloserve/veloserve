@@ -2,6 +2,10 @@
 //!
 //! Handles TOML-based configuration for the server.
 
+mod listen;
+
+pub use listen::ListenAddr;
+
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -100,6 +104,26 @@ impl Config {
             ));
         }
 
+        if self.server.listen.is_empty() {
+            return Err(ConfigError::ValidationError(
+                "listen must name at least one address".to_string(),
+            ));
+        }
+        // Each listener holds a connection slot while it waits, so with fewer
+        // slots than listeners some would never accept anything.
+        if self.server.max_connections < self.server.listen.len() {
+            return Err(ConfigError::ValidationError(format!(
+                "max_connections must be at least the number of listen addresses ({})",
+                self.server.listen.len()
+            )));
+        }
+        if self.server.unix_socket_mode_bits().is_none() {
+            return Err(ConfigError::ValidationError(format!(
+                "unix_socket_mode must be octal permissions such as \"0660\", got \"{}\"",
+                self.server.unix_socket_mode
+            )));
+        }
+
         // A body cap that cannot be parsed would silently fall back to a
         // different limit than the operator wrote down, so refuse to start.
         match parse_byte_size(&self.server.max_body_size) {
@@ -149,9 +173,13 @@ impl Config {
 /// Server configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
-    /// HTTP listen address
-    #[serde(default = "default_listen")]
-    pub listen: String,
+    /// HTTP listen addresses: `IP:port` or `unix:/path`, one or a list
+    #[serde(default = "default_listen", deserialize_with = "listen::one_or_many")]
+    pub listen: Vec<ListenAddr>,
+
+    /// Permissions of Unix sockets in `listen`, in octal
+    #[serde(default = "default_unix_socket_mode")]
+    pub unix_socket_mode: String,
 
     /// HTTPS listen address
     #[serde(default)]
@@ -182,6 +210,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            unix_socket_mode: default_unix_socket_mode(),
             listen_ssl: None,
             workers: default_workers(),
             max_connections: default_max_connections(),
@@ -189,6 +218,21 @@ impl Default for ServerConfig {
             request_timeout: default_request_timeout(),
             max_body_size: default_max_body_size(),
         }
+    }
+}
+
+impl ServerConfig {
+    /// The `listen` addresses as one line of text
+    pub fn listen_display(&self) -> String {
+        let addrs: Vec<String> = self.listen.iter().map(ListenAddr::to_string).collect();
+        addrs.join(", ")
+    }
+
+    /// `unix_socket_mode` as permission bits, or `None` if it is not valid
+    pub fn unix_socket_mode_bits(&self) -> Option<u32> {
+        u32::from_str_radix(&self.unix_socket_mode, 8)
+            .ok()
+            .filter(|mode| *mode <= 0o777)
     }
 }
 
@@ -276,8 +320,13 @@ fn parse_byte_size(raw: &str) -> Option<u64> {
         .checked_mul(multiplier)
 }
 
-fn default_listen() -> String {
-    "0.0.0.0:8080".to_string()
+fn default_listen() -> Vec<ListenAddr> {
+    vec![ListenAddr::Tcp(([0, 0, 0, 0], 8080).into())]
+}
+
+/// Any local user may connect, as with a TCP listener on localhost.
+fn default_unix_socket_mode() -> String {
+    "0666".to_string()
 }
 
 fn default_workers() -> String {
@@ -741,7 +790,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.server.listen, "0.0.0.0:8080");
+        assert_eq!(config.server.listen_display(), "0.0.0.0:8080");
         assert!(config.cache.enable);
         assert!(config.cache.l1_enabled);
         assert!(config.cache.l2_enabled);
@@ -830,10 +879,47 @@ mod tests {
         "#;
 
         let config = Config::from_str(toml).unwrap();
-        assert_eq!(config.server.listen, "127.0.0.1:9000");
+        assert_eq!(config.server.listen_display(), "127.0.0.1:9000");
         assert_eq!(config.server.workers, "4");
         assert_eq!(config.php.version, "8.3");
         assert_eq!(config.cache.default_ttl, 7200);
+    }
+
+    #[test]
+    fn test_listen_accepts_one_address_or_a_list() {
+        let listen = |value: &str| {
+            Config::from_str(&format!("[server]\nlisten = {value}"))
+                .map(|config| config.server.listen_display())
+                .map_err(|e| e.to_string())
+        };
+
+        #[cfg(unix)]
+        {
+            assert_eq!(listen(r#""unix:/run/v.sock""#).unwrap(), "unix:/run/v.sock");
+            assert_eq!(
+                listen(r#"["127.0.0.1:80", "unix:/run/v.sock"]"#).unwrap(),
+                "127.0.0.1:80, unix:/run/v.sock"
+            );
+            assert!(listen(r#""unix:v.sock""#)
+                .unwrap_err()
+                .contains("absolute path"));
+        }
+        assert!(listen(r#""localhost""#).unwrap_err().contains("IP:port"));
+        assert!(listen("[]").is_err());
+    }
+
+    #[test]
+    fn test_unix_socket_mode_must_be_octal_permissions() {
+        for (mode, valid) in [
+            ("0660", true),
+            ("600", true),
+            ("0888", false),
+            ("7777", false),
+            ("rw", false),
+        ] {
+            let toml = format!("[server]\nunix_socket_mode = \"{mode}\"");
+            assert_eq!(Config::from_str(&toml).is_ok(), valid, "{mode}");
+        }
     }
 
     #[test]

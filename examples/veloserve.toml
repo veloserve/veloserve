@@ -4,6 +4,8 @@
 [server]
 # HTTP listen address
 listen = "0.0.0.0:8080"
+# Or a Unix socket, for use behind a local reverse proxy:
+# listen = "unix:/run/veloserve/http.sock"
 
 # HTTPS listen address (optional)
 # listen_ssl = "0.0.0.0:443"
