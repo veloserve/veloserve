@@ -21,6 +21,9 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
+mod common;
+use common::reserve_local_addr;
+
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -303,8 +306,4 @@ async fn a_paused_download_is_not_idle() -> Result<()> {
     let body = response.into_body().collect().await?.to_bytes();
     assert_eq!(body.len(), BIG_FILE_SIZE);
     Ok(())
-}
-
-fn reserve_local_addr() -> Result<SocketAddr> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?)
 }

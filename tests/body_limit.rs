@@ -16,6 +16,9 @@ use hyper_util::rt::TokioExecutor;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
+mod common;
+use common::reserve_local_addr;
+
 /// The `max_body_size` the test server is started with.
 const BODY_LIMIT: usize = 1024;
 
@@ -194,11 +197,4 @@ async fn wait_until_ready(addr: SocketAddr) -> Result<()> {
     }
 
     Err(anyhow::anyhow!("server did not become ready on {}", addr))
-}
-
-fn reserve_local_addr() -> Result<SocketAddr> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind ephemeral socket")?;
-    let addr = listener.local_addr().context("read local addr")?;
-    drop(listener);
-    Ok(addr)
 }
