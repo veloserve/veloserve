@@ -107,7 +107,7 @@ When you create an account, VeloPanel automatically:
 - Reloads VeloServe to serve the new site
 
 !!! warning "Community Tier Limit"
-    On the free Community license, you can create up to **5 accounts**. The UI will show an error when the limit is reached.
+    On the free Community license, you can create **1 account**. The UI will show an error when the limit is reached.
 
 ### Suspending / Unsuspending
 
@@ -151,7 +151,7 @@ Click **+ Add Domain** to open the modal:
 VeloPanel automatically generates a VeloServe vhost config and reloads the web server.
 
 !!! warning "Community Tier Limit"
-    The Community license allows up to **10 total domains** across all accounts.
+    The Community license allows **1 domain** in total.
 
 ### Deleting a Domain
 

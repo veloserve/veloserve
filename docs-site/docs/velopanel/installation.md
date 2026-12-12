@@ -6,44 +6,23 @@
 - **Database**: One of MySQL 8+, MariaDB 10.5+, SQLite 3, or PostgreSQL 14+
 - **Privileges**: Root access
 
-## Quick Install
+!!! warning "Not publicly available yet"
+    VeloPanel cannot be downloaded publicly yet. To hear about early access,
+    [open an issue](https://github.com/veloserve/veloserve/issues) in the VeloServe repository.
+    The steps below are for people who have been given the VeloPanel binary.
 
-The interactive installer handles everything:
+    The VeloServe web server is open source and [available now](../getting-started/installation.md).
+
+## Install
+
+### 1. Install VeloServe and the VeloPanel binary
+
+[Install VeloServe](../getting-started/installation.md) first, then copy the VeloPanel binary you
+received into place:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/veloserve/velopanel/main/install.sh | bash
+install -m 755 velopanel-linux-x86_64 /usr/local/bin/velopanel   # or velopanel-linux-aarch64
 ```
-
-The installer will:
-
-1. Detect your OS and architecture
-2. Prompt for your database backend (MySQL, MariaDB, SQLite, PostgreSQL)
-3. Download the correct VeloPanel binary
-4. Download and configure VeloServe (HTTP/HTTPS web server)
-5. Create the database, config file, and systemd services
-6. Start both VeloPanel and VeloServe
-
-After installation, open `http://your-server:7070` and create your admin account.
-
-## Manual Install
-
-### 1. Download the binary
-
-=== "x86_64"
-
-    ```bash
-    wget https://github.com/veloserve/velopanel/releases/latest/download/velopanel-linux-x86_64
-    chmod +x velopanel-linux-x86_64
-    mv velopanel-linux-x86_64 /usr/local/bin/velopanel
-    ```
-
-=== "aarch64 (ARM64)"
-
-    ```bash
-    wget https://github.com/veloserve/velopanel/releases/latest/download/velopanel-linux-aarch64
-    chmod +x velopanel-linux-aarch64
-    mv velopanel-linux-aarch64 /usr/local/bin/velopanel
-    ```
 
 ### 2. Create directories
 
@@ -101,8 +80,8 @@ home_base = "/home"
 veloserve_config_path = "/etc/veloserve/veloserve.toml"
 
 # Community tier limits (override with a license key)
-max_accounts_free = 5
-max_domains_free = 10
+max_accounts_free = 1
+max_domains_free = 1
 TOML
 ```
 
@@ -155,14 +134,17 @@ curl -s http://localhost:7070/api/auth/setup \
 | `veloserve_config_path` | `/etc/veloserve/veloserve.toml` | Path to VeloServe config |
 | `acme_email` | (empty) | Email for Let's Encrypt registration |
 | `acme_staging` | `false` | Use Let's Encrypt staging environment |
-| `max_accounts_free` | `5` | Max accounts on community tier |
-| `max_domains_free` | `10` | Max domains on community tier |
+| `max_accounts_free` | `1` | Max accounts on community tier |
+| `max_domains_free` | `1` | Max domains on community tier |
 | `license_key_path` | (empty) | Path to license key file for Pro/Business |
 
 ## Uninstall
 
-```bash
-curl -sSL https://raw.githubusercontent.com/veloserve/velopanel/main/uninstall.sh | bash
-```
+This removes the service and the binary. Your configuration in `/etc/veloserve`, the panel data in
+`/var/lib/velopanel` and the hosted sites are kept.
 
-This stops and removes the VeloPanel service, binary, and config. Optionally removes all data.
+```bash
+systemctl disable --now velopanel
+rm /etc/systemd/system/velopanel.service /usr/local/bin/velopanel
+systemctl daemon-reload
+```

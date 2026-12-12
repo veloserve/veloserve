@@ -98,8 +98,8 @@ curl -s -X POST http://localhost:7070/api/accounts \
 ```
 
 !!! warning "License Limits"
-    On the Community tier, account creation is capped at 5 accounts. Attempting to create a 6th returns:
-    `{"ok":false,"error":"Account limit reached (5/5). Upgrade your license for more."}`
+    On the Community tier, you can create 1 account. Attempting to create a second returns:
+    `{"ok":false,"error":"Account limit reached (1/1). Upgrade your license for more."}`
 
 ### All account endpoints
 
@@ -160,7 +160,7 @@ curl -s -X POST http://localhost:7070/api/domains \
 | `document_root` | string | Yes | Absolute path to document root |
 
 !!! warning "License Limits"
-    Community tier is limited to 10 total domains across all accounts.
+    The Community tier is limited to 1 domain in total.
 
 ### All domain endpoints
 
@@ -434,8 +434,8 @@ curl -s http://localhost:7070/api/system/stats -H "$AUTH"
 {
   "ok": true,
   "data": {
-    "accounts": { "count": 3, "limit": 5 },
-    "domains": { "count": 7, "limit": 10 },
+    "accounts": { "count": 1, "limit": 1 },
+    "domains": { "count": 1, "limit": 1 },
     "cpu": { "count": 4, "usage_percent": 12.5 },
     "memory": { "total_mb": 8192, "used_mb": 3200 },
     "disk": { "total_mb": 100000, "used_mb": 45000 },
