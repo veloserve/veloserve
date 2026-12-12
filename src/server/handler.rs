@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::php::sapi::PhpResponse;
 use crate::php::{ConnectionInfo, PhpPool};
 use crate::server::cache_warmer::{CacheWarmer, WarmRequestPayload};
+use crate::server::metrics::SERVER_METRICS;
 use crate::server::static_files::StaticFileHandler;
 
 use anyhow::{anyhow, Result};
@@ -244,6 +245,8 @@ impl RequestHandler {
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
+        SERVER_METRICS.record_request();
+
         let path = req.uri().path().to_string();
 
         // Health check endpoint (internal)
@@ -1167,7 +1170,7 @@ impl RequestHandler {
         let l1_misses = cache_stats["l1"]["misses"].as_u64().unwrap_or(0);
         let l2_misses = cache_stats["l2"]["misses"].as_u64().unwrap_or(0);
         let metrics = serde_json::json!({
-            "requests_total": 0,
+            "requests_total": SERVER_METRICS.requests_total(),
             "cache_hits": l1_hits + l2_hits,
             "cache_misses": l1_misses + l2_misses,
             "cache_hit_rate": cache_stats["hit_rate"],

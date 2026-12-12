@@ -71,6 +71,11 @@ impl ResolvesServerCert for VeloServeCertResolver {
     }
 }
 
+/// ALPN protocols offered on the TLS listener, most preferred first.
+///
+/// A client only speaks HTTP/2 if the server offers `h2` here.
+pub const ALPN_PROTOCOLS: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
 pub fn build_tls_config(config: &Config) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     let resolver = VeloServeCertResolver::from_config(config)?;
 
@@ -98,9 +103,12 @@ pub fn build_tls_config(config: &Config) -> Result<ServerConfig, Box<dyn std::er
         }
     };
 
-    Ok(builder
+    let mut tls_config = builder
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver)))
+        .with_cert_resolver(Arc::new(resolver));
+    tls_config.alpn_protocols = ALPN_PROTOCOLS.iter().map(|p| p.to_vec()).collect();
+
+    Ok(tls_config)
 }
 
 /// Translate configured versions into the rustls constants.

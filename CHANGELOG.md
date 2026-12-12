@@ -16,6 +16,21 @@
   `unix_socket_mode` sets the socket permissions. Existing configurations are
   unaffected. `veloserve cache warm --api` accepts `unix:` addresses too.
 - An invalid `listen` address is now reported by `veloserve config validate`.
+- `GET /api/v1/metrics` now reports the real number of requests served since process start in `requests_total`. It was previously hardcoded to `0`, so the field was structurally always wrong.
+- **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised
+  in the docs but never offered in ALPN, and the TLS accept loop served every
+  connection as HTTP/1.1. The HTTPS listener now offers `h2` and `http/1.1`;
+  clients that send no ALPN extension still get HTTP/1.1. No configuration is
+  needed, and the plaintext listener stays HTTP/1.1 only.
+- HTTP/2 requests are routed, cached and passed to PHP by their `:authority`,
+  exactly like a `Host` header, and `Cookie` headers split by the client are
+  joined again before the cache and PHP see them. An HTTP/1.1 request with an
+  absolute URI is now handled the same way, so its authority wins over `Host`.
+- `keepalive_timeout` applies to HTTP/2: a connection with no open request for
+  that long is closed, so it cannot hold a `max_connections` slot forever. Each
+  HTTP/2 connection may carry at most 200 concurrent requests.
+- Ordinary HTTP/2 client disconnects are logged at debug level, not error.
+- Removed the unused cleartext `Server::run_h2`.
 - **Security: the `/api/v1/*` control API now requires a bearer token.** It was
   routed on path prefix alone and dispatched all eight of its routes without
   checking any credential, on the same public listener that serves customer
@@ -100,6 +115,26 @@ The `vephp` Unix socket was an unauthenticated "execute this file" service reach
 
 - `[server] max_connections` and `[server] keepalive_timeout` are now enforced. Both keys have been parsed, validated, printed by `veloserve config show` and documented since the config module was written, but no code ever read them: the accept loops spawned an unbounded task per socket and built each connection with no timer, so hyper had no way to apply a header read timeout. A client could open sockets and dribble one header byte at a time until the process ran out of file descriptors and tasks — on shared hosting, one tenant's attacker taking down every tenant. Connections are now capped by a semaphore shared across the HTTP and HTTPS listeners, and a connection that holds a slot without a request in flight is closed after `keepalive_timeout`.
 - The TLS accept loop performed its handshake inside the spawned task with no bound, so a client could hold a connection slot open by starting a handshake and stalling. The handshake is now subject to the same `keepalive_timeout`.
+
+### PHP socket mode (vephp)
+
+- **`[php] mode = "socket"` now actually uses vephp** (#73). Previously it only
+  checked that the socket file existed and then ran php-cgi itself as the
+  VeloServe user, so none of vephp's isolation applied: not the `--docroot`
+  sandbox, not the per-user worker. VeloServe now sends each PHP request
+  (CGI environment and body) to vephp over the framed protocol and parses
+  php-cgi's output exactly as in CGI mode. If vephp is down the request fails
+  with a 500; there is no fallback to running PHP in-process.
+- vephp fixes found along the way:
+  - Every PHP request was serialized: the pool lock was held for the whole
+    php-cgi run. Requests now run concurrently up to `--workers`.
+  - POST bodies never reached PHP: php-cgi was started with an empty stdin.
+  - A full pool returned `202` with an empty body and the request was never
+    run. Requests now wait up to 10 seconds for a free worker, then get a 503.
+  - When PHP exited non-zero, its output was discarded; it is now returned,
+    matching CGI mode (a PHP fatal error page reaches the browser).
+- The vephp wire protocol moved into the library (`veloserve::vephp_protocol`)
+  so VeloServe and vephp share one definition.
 
 ---
 

@@ -39,6 +39,8 @@ enable = true
 #              vephp -s /run/veloserve/php.sock --docroot /var/www
 #            vephp creates the socket mode 0660, so the user VeloServe runs as
 #            must be in the socket's group.
+#            Requests beyond vephp's worker count wait up to 10s for a free
+#            worker, then get a 500 that names vephp's 503 in the log.
 #   embed  - PHP linked directly via FFI (requires --features php-embed build).
 mode = "cgi"
 

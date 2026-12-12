@@ -14,24 +14,30 @@ cert = "/etc/veloserve/ssl/cert.pem"
 key = "/etc/veloserve/ssl/key.pem"
 ```
 
-## TLS Options
+:::warning
 
-```toml
-[tls]
-enable = true
-cert_file = "/etc/veloserve/ssl/cert.pem"
-key_file = "/etc/veloserve/ssl/key.pem"
-min_version = "1.2"
-alpn = ["h2", "http/1.1"]
-```
+Earlier versions of this page documented a `[tls]` section. It does not exist,
+and the server ignores unknown sections without a warning, so a config copied
+from it served no TLS. Use `[server] listen_ssl` with `[ssl]` as shown above.
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `enable` | bool | `false` | Enable TLS listener |
-| `cert_file` | string | required | Path to certificate PEM file |
-| `key_file` | string | required | Path to private key PEM file |
-| `min_version` | string | `"1.2"` | Minimum TLS version (`"1.2"` or `"1.3"`) |
-| `alpn` | array | `["h2", "http/1.1"]` | ALPN protocol negotiation |
+:::
+
+## HTTP/2
+
+HTTP/2 is negotiated over TLS via ALPN and requires no configuration. The HTTPS
+listener advertises `h2` and `http/1.1`, in that order, on every connection:
+
+- A client that asks for `h2` is served HTTP/2.
+- A client that asks for `http/1.1`, or sends no ALPN extension at all, is
+  served HTTP/1.1.
+
+There is no key to turn ALPN off or to reorder the list. HTTP/2 is only offered
+on the HTTPS listener — the plaintext `listen` port is always HTTP/1.1, as
+VeloServe does not implement h2c (cleartext HTTP/2) or HTTP/3.
+
+An HTTP/2 connection with no open request is closed after `[server]
+keepalive_timeout` seconds. Each connection can carry up to 200 requests at once,
+and counts once towards `max_connections`.
 
 ## Global SSL (Fallback Certificate)
 

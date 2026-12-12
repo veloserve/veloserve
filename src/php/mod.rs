@@ -388,8 +388,8 @@ impl PhpPool {
             .map_err(|_| anyhow!("Failed to acquire PHP worker permit"))?;
 
         self.active_workers.fetch_add(1, Ordering::SeqCst);
-        let result = self
-            .do_execute_cgi(
+        let result = if self.mode == PhpMode::Socket {
+            self.do_execute_socket(
                 script_path,
                 req_parts,
                 doc_root,
@@ -398,10 +398,110 @@ impl PhpPool {
                 body,
                 conn,
             )
-            .await;
+            .await
+        } else {
+            self.do_execute_cgi(
+                script_path,
+                req_parts,
+                doc_root,
+                script_name,
+                path_info,
+                body,
+                conn,
+            )
+            .await
+        };
         self.active_workers.fetch_sub(1, Ordering::SeqCst);
 
         result
+    }
+
+    /// Run a script through the vephp worker on `[php] socket_path`.
+    ///
+    /// The request carries the same CGI environment and body that CGI mode
+    /// hands php-cgi directly; vephp validates the script against its
+    /// `--docroot` sandbox, runs php-cgi as its own user, and returns php-cgi's
+    /// raw output, which the caller parses exactly as in CGI mode.
+    #[allow(clippy::too_many_arguments)]
+    async fn do_execute_socket(
+        &self,
+        script_path: &Path,
+        req_parts: &hyper::http::request::Parts,
+        doc_root: &Path,
+        script_name: &str,
+        path_info: &str,
+        body: &[u8],
+        conn: &ConnectionInfo,
+    ) -> Result<String> {
+        use crate::vephp_protocol::{
+            read_frame_async, write_frame_async, PhpRequest as VephpRequest,
+            PhpResponse as VephpResponse,
+        };
+
+        let mut env = build_cgi_env_from_parts(
+            req_parts,
+            script_path,
+            doc_root,
+            script_name,
+            path_info,
+            conn,
+        );
+        if !body.is_empty() {
+            env.insert("CONTENT_LENGTH".to_string(), body.len().to_string());
+        }
+
+        let mut request = VephpRequest::execute(script_path.to_path_buf());
+        request.method = req_parts.method.to_string();
+        request.uri = req_parts.uri.to_string();
+        request.document_root = doc_root.to_path_buf();
+        request.remote_addr = conn.remote_ip();
+        request.server_vars = env;
+        request.body = body.to_vec();
+        request.timeout_secs = u32::try_from(self.config.max_execution_time).unwrap_or(u32::MAX);
+
+        let payload = bincode::serialize(&request)
+            .map_err(|e| anyhow!("Failed to encode vephp request: {}", e))?;
+        let socket_path = &self.config.socket_path;
+
+        // One bound over connect, send and receive: execution time, plus up to
+        // 10s vephp may hold the request waiting for a free worker slot, plus
+        // slack. vephp enforces its own limits too, but a wedged worker must
+        // not hold this request forever.
+        let exchange = async {
+            let mut stream = tokio::net::UnixStream::connect(socket_path)
+                .await
+                .map_err(|e| anyhow!("Failed to connect to vephp at {}: {}", socket_path, e))?;
+            write_frame_async(&mut stream, &payload)
+                .await
+                .map_err(|e| anyhow!("Failed to send request to vephp: {}", e))?;
+            read_frame_async(&mut stream)
+                .await
+                .map_err(|e| anyhow!("Failed to read vephp response: {}", e))?
+                .ok_or_else(|| anyhow!("vephp closed the connection without responding"))
+        };
+        let limit = std::time::Duration::from_secs(self.config.max_execution_time.max(1) + 15);
+        let frame = tokio::time::timeout(limit, exchange)
+            .await
+            .map_err(|_| anyhow!("vephp did not respond within {}s", limit.as_secs()))??;
+
+        let response: VephpResponse = bincode::deserialize(&frame)
+            .map_err(|e| anyhow!("Failed to decode vephp response: {}", e))?;
+
+        if !response.stderr.trim().is_empty() && response.success {
+            warn!("PHP stderr (vephp): {}", response.stderr.trim());
+        }
+
+        if response.success {
+            Ok(response.body)
+        } else {
+            Err(anyhow!(
+                "vephp returned {}: {}",
+                response.status_code,
+                response
+                    .error
+                    .unwrap_or_else(|| "unknown error".to_string())
+            ))
+        }
     }
 
     /// Execute a PHP script (simple mode - for backward compatibility)

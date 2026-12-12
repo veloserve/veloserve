@@ -27,6 +27,7 @@ pub mod config;
 mod local_client;
 pub mod php;
 pub mod server;
+pub mod vephp_protocol;
 
 pub use config::Config;
 pub use server::Server;

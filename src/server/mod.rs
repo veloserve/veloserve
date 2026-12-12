@@ -4,13 +4,16 @@
 
 mod cache_warmer;
 mod handler;
+mod http2_conn;
 mod listener;
+mod metrics;
 mod router;
 mod static_files;
 pub mod tls;
 
 pub use cache_warmer::{CacheWarmer, WarmRequestPayload};
 pub use handler::RequestHandler;
+pub use metrics::{ServerMetrics, SERVER_METRICS};
 pub use router::Router;
 pub use static_files::StaticFileHandler;
 
@@ -22,11 +25,10 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::future::{join_all, BoxFuture};
 use http_body_util::Full;
-use hyper::header::{HeaderValue, CONTENT_TYPE};
+use hyper::header::{HeaderValue, CONTENT_TYPE, COOKIE, HOST};
 use hyper::server::conn::http1;
-use hyper::server::conn::http2;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use listener::Accept;
 use std::net::SocketAddr;
@@ -294,53 +296,14 @@ impl Server {
                     },
                 };
 
-                serve_connection(
-                    TokioIo::new(tls_stream),
-                    remote_addr,
-                    config,
-                    cache,
-                    warmer,
-                    php_pool,
-                    true,
-                )
-                .await;
-            });
-        }
-    }
-
-    /// Run the server with HTTP/2 support (requires TLS)
-    #[allow(dead_code)]
-    pub async fn run_h2(&self, listener: TcpListener) -> Result<()> {
-        info!("Starting HTTP/2 server");
-
-        loop {
-            let (stream, remote_addr) = listener.accept().await?;
-            debug!("Accepted HTTP/2 connection from {}", remote_addr);
-
-            let config = self.config.clone();
-            let cache = self.cache.clone();
-            let warmer = self.warmer.clone();
-            let php_pool = self.php_pool.clone();
-
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-
-                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let config = config.clone();
-                    let cache = cache.clone();
-                    let warmer = warmer.clone();
-                    let php_pool = php_pool.clone();
-
-                    async move {
-                        handle_request(req, remote_addr, config, cache, warmer, php_pool, true)
-                            .await
-                    }
-                });
-
-                let conn = http2::Builder::new(TokioExecutor).serve_connection(io, service);
-
-                if let Err(e) = conn.await {
-                    error!("HTTP/2 connection error: {}", e);
+                // Anything but an explicit `h2`, including no ALPN at all, is
+                // served as HTTP/1.1.
+                let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                let io = TokioIo::new(tls_stream);
+                if is_h2 {
+                    http2_conn::serve(io, remote_addr, config, cache, warmer, php_pool).await;
+                } else {
+                    serve_connection(io, remote_addr, config, cache, warmer, php_pool, true).await;
                 }
             });
         }
@@ -372,7 +335,7 @@ fn request_timeout(config: &Config) -> Option<Duration> {
     }
 }
 
-/// Serve one accepted connection to completion.
+/// Serve one accepted HTTP/1.1 connection to completion.
 ///
 /// Shared by the HTTP and HTTPS accept loops so the two cannot drift apart on
 /// timeout configuration.
@@ -450,20 +413,78 @@ fn is_benign_connection_error(e: &hyper::Error) -> bool {
     }
     if let Some(source) = e.source() {
         if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
-            return matches!(
-                io_err.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-            );
+            return is_disconnect(io_err);
+        }
+        // `h2::Error::source()` is always `None`, so the io error underneath is
+        // only reachable through `get_io`.
+        if let Some(h2_err) = source.downcast_ref::<h2::Error>() {
+            return match h2_err.get_io() {
+                Some(io_err) => is_disconnect(io_err),
+                None => matches!(
+                    h2_err.reason(),
+                    Some(h2::Reason::NO_ERROR) | Some(h2::Reason::CANCEL)
+                ),
+            };
         }
     }
     false
 }
 
+/// Whether an I/O error is an ordinary peer disconnect. `UnexpectedEof` is how
+/// rustls reports a peer that closed the socket without a TLS `close_notify`.
+fn is_disconnect(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+/// Give every request the shape the rest of the server expects: the target host
+/// in `Host`, an origin-form URI, and a single `Cookie` header.
+///
+/// HTTP/2 carries the host in `:authority`, which hyper puts in the URI and not
+/// in `Host`. Virtual host routing, cache keys and the PHP environment all read
+/// `Host`, so without this every HTTP/2 request would be treated as one for
+/// `localhost`. HTTP/2 clients may also split `Cookie` into several headers,
+/// which must be joined before use (RFC 9113 section 8.2.3).
+fn normalize_request<B>(req: &mut Request<B>) {
+    if req.method() != Method::CONNECT {
+        if let Some(authority) = req.uri().authority() {
+            // Drop any userinfo. The authority overrides a `Host` header that
+            // disagrees with it (RFC 9112 section 3.2.2).
+            let host = authority.as_str().rsplit('@').next().unwrap_or_default();
+            if let Ok(host) = HeaderValue::from_str(host) {
+                req.headers_mut().insert(HOST, host);
+            }
+            let origin_form = req
+                .uri()
+                .path_and_query()
+                .cloned()
+                .map(Uri::from)
+                .unwrap_or_else(|| Uri::from_static("/"));
+            *req.uri_mut() = origin_form;
+        }
+    }
+
+    let cookies: Vec<&[u8]> = req
+        .headers()
+        .get_all(COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if cookies.len() > 1 {
+        if let Ok(joined) = HeaderValue::from_bytes(&cookies.join(&b"; "[..])) {
+            req.headers_mut().insert(COOKIE, joined);
+        }
+    }
+}
+
 /// Handle incoming HTTP request
 async fn handle_request(
-    req: Request<hyper::body::Incoming>,
+    mut req: Request<hyper::body::Incoming>,
     remote_addr: SocketAddr,
     config: Arc<Config>,
     cache: Arc<CacheManager>,
@@ -471,6 +492,8 @@ async fn handle_request(
     php_pool: Arc<PhpPool>,
     is_https: bool,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    normalize_request(&mut req);
+
     let method = req.method().clone();
     let uri = req.uri().clone();
     let start = std::time::Instant::now();
@@ -580,5 +603,52 @@ mod tests {
             response.headers().get("Server").map(|v| v.as_bytes()),
             Some(crate::SERVER_NAME.as_bytes())
         );
+    }
+
+    fn normalized(uri: &str, headers: &[(&str, &str)]) -> Request<()> {
+        let mut builder = Request::builder().uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(()).unwrap();
+        normalize_request(&mut req);
+        req
+    }
+
+    #[test]
+    fn authority_becomes_the_host_header() {
+        let req = normalized("https://shop.test:8443/cart?id=1", &[]);
+        assert_eq!(req.headers()["host"], "shop.test:8443");
+        assert_eq!(req.uri().to_string(), "/cart?id=1");
+    }
+
+    #[test]
+    fn authority_overrides_a_conflicting_host_header() {
+        let req = normalized("https://user@a.test/", &[("host", "b.test")]);
+        let hosts: Vec<_> = req.headers().get_all("host").iter().collect();
+        assert_eq!(hosts, ["a.test"]);
+    }
+
+    #[test]
+    fn origin_form_requests_are_untouched() {
+        let req = normalized("/a?b=c", &[("host", "a.test"), ("cookie", "x=1")]);
+        assert_eq!(req.uri().to_string(), "/a?b=c");
+        assert_eq!(req.headers()["host"], "a.test");
+        assert_eq!(req.headers()["cookie"], "x=1");
+    }
+
+    #[test]
+    fn split_cookies_are_joined() {
+        let req = normalized("/", &[("cookie", "a=1"), ("cookie", "PHPSESSID=2")]);
+        let cookies: Vec<_> = req.headers().get_all("cookie").iter().collect();
+        assert_eq!(cookies, ["a=1; PHPSESSID=2"]);
+    }
+
+    #[test]
+    fn only_disconnects_are_benign_io_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_disconnect(&Error::from(ErrorKind::ConnectionReset)));
+        assert!(is_disconnect(&Error::from(ErrorKind::UnexpectedEof)));
+        assert!(!is_disconnect(&Error::from(ErrorKind::PermissionDenied)));
     }
 }
