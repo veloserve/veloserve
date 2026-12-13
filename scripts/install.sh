@@ -1,6 +1,7 @@
 #!/bin/bash
 # VeloServe Installer
 # Usage: curl -sSL https://veloserve.io/install.sh | bash
+# With the VeloPanel control panel: curl -sSL https://veloserve.io/install.sh | bash -s -- --with-panel
 # Or: curl -sSL https://raw.githubusercontent.com/veloserve/veloserve/main/scripts/install.sh | bash
 
 set -e
@@ -17,10 +18,108 @@ VERSION="${VELOSERVE_VERSION:-latest}"
 INSTALL_DIR="${VELOSERVE_INSTALL_DIR:-/usr/local/bin}"
 GITHUB_REPO="veloserve/veloserve"
 
+# ask, yes or no
+WITH_PANEL="ask"
+PANEL_TAG=""
+PANEL_ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --with-panel)    WITH_PANEL="yes" ;;
+        --without-panel) WITH_PANEL="no" ;;
+        --accept-license|--unattended) PANEL_ARGS+=("$1") ;;
+        --help|-h)
+            cat << 'EOF'
+VeloServe installer
+
+  --with-panel       Also install VeloPanel, the hosting control panel (Linux, as root)
+  --without-panel    Install only VeloServe, without asking
+
+With --with-panel:
+  --accept-license   Accept the VeloPanel license terms
+  --unattended       Ask nothing; needs --accept-license and VELOPANEL_ADMIN_PASSWORD
+EOF
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1 (see --help)" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+if [ "${#PANEL_ARGS[@]}" -gt 0 ] && [ "${WITH_PANEL}" != "yes" ]; then
+    echo "${PANEL_ARGS[*]}: only valid together with --with-panel" >&2
+    exit 1
+fi
+
 echo -e "${BLUE}"
 echo "  ⚡ VeloServe Installer"
 echo "  High-performance web server with embedded PHP"
 echo -e "${NC}"
+
+# The newest public VeloPanel release, such as "panel-v1.1.0"; empty while there is none.
+get_panel_tag() {
+    curl -fsSL "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100" 2> /dev/null | \
+        sed -nE 's/.*"tag_name": *"(panel-v[0-9.]+)".*/\1/p' | head -n 1 || true
+}
+
+# Sets PANEL_TAG when VeloPanel should be installed too. Answers come from the terminal, because
+# stdin is this script under `curl | bash`. Without a terminal only VeloServe is installed.
+choose_components() {
+    local tag answer=""
+
+    if [ "${WITH_PANEL}" = "no" ] || [ "$(uname -s)" != "Linux" ]; then
+        if [ "${WITH_PANEL}" = "yes" ]; then
+            echo -e "${RED}Error: VeloPanel runs on Linux only${NC}"
+            exit 1
+        fi
+        return
+    fi
+
+    tag=$(get_panel_tag)
+    if [ -z "${tag}" ]; then
+        if [ "${WITH_PANEL}" = "yes" ]; then
+            echo -e "${RED}Error: no public VeloPanel release found${NC}"
+            exit 1
+        fi
+        return
+    fi
+
+    if [ "${WITH_PANEL}" = "ask" ]; then
+        { exec 3< /dev/tty; } 2> /dev/null || return 0
+        echo "What do you want to install?"
+        echo "  1) VeloServe: the web server. Open source (MIT), free for any use. [default]"
+        echo "  2) VeloServe + VeloPanel: adds the hosting control panel. Proprietary; free for"
+        echo "     1 account and 1 domain, Pro and Business need a license key."
+        read -rp "Choose [1-2]: " answer <&3 || answer=""
+        exec 3<&-
+        case "${answer}" in
+            ""|1) return ;;
+            2)    ;;
+            *)    echo -e "${RED}Error: invalid choice${NC}"; exit 1 ;;
+        esac
+    fi
+
+    PANEL_TAG="${tag}"
+}
+
+# VeloPanel's own installer also installs and configures VeloServe.
+install_with_panel() {
+    local base="https://github.com/${GITHUB_REPO}/releases/download/${PANEL_TAG}"
+
+    if [ "$(id -u)" -ne 0 ]; then
+        echo -e "${RED}Error: VeloPanel must be installed as root. Run: curl -sSL https://veloserve.io/install.sh | sudo bash -s -- --with-panel${NC}"
+        exit 1
+    fi
+
+    PANEL_TMP=$(mktemp -d)
+    trap 'rm -rf "${PANEL_TMP}"' EXIT
+    curl -fsSL -o "${PANEL_TMP}/install-panel.sh" "${base}/install-panel.sh"
+    curl -fsSL -o "${PANEL_TMP}/install-panel.sh.sha256" "${base}/install-panel.sh.sha256"
+    (cd "${PANEL_TMP}" && sha256sum --quiet -c install-panel.sh.sha256)
+    bash "${PANEL_TMP}/install-panel.sh" "${PANEL_ARGS[@]}"
+}
 
 # Detect OS and architecture
 detect_platform() {
@@ -224,6 +323,12 @@ EOF
 # Main installation
 main() {
     local platform version
+
+    choose_components
+    if [ -n "${PANEL_TAG}" ]; then
+        install_with_panel
+        return
+    fi
 
     # Detect platform
     platform=$(detect_platform)

@@ -6,6 +6,9 @@
 curl -sSL https://veloserve.io/install.sh | bash
 ```
 
+On Linux the installer asks whether to install VeloServe alone or together with
+[VeloPanel](../velopanel/installation.md), the hosting control panel.
+
 ## Manual Download
 
 Download pre-built binaries from [GitHub Releases](https://github.com/veloserve/veloserve/releases):

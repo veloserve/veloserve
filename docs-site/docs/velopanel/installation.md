@@ -3,25 +3,55 @@
 ## Requirements
 
 - **OS**: Linux (x86_64 or aarch64) — Ubuntu 22.04+, Debian 12+, AlmaLinux 9+, Rocky 9+
-- **Database**: One of MySQL 8+, MariaDB 10.5+, SQLite 3, or PostgreSQL 14+
+- **Database**: MariaDB 10.5+, MySQL 8+ or PostgreSQL 13+; the installer sets one up if needed
 - **Privileges**: Root access
 
-!!! warning "Not publicly available yet"
-    VeloPanel cannot be downloaded publicly yet. To hear about early access,
-    [open an issue](https://github.com/veloserve/veloserve/issues) in the VeloServe repository.
-    The steps below are for people who have been given the VeloPanel binary.
+## Install with one command
 
-    The VeloServe web server is open source and [available now](../getting-started/installation.md).
+On a fresh server, as root:
 
-## Install
+```bash
+curl -sSL https://veloserve.io/install.sh | bash -s -- --with-panel
+```
+
+The installer asks for the database, the panel port and an admin account, installs VeloServe and
+VeloPanel, and starts both. The panel is then at `http://your-server:7070`. Without `--with-panel`
+the same command asks whether to install VeloServe alone or with VeloPanel.
+
+!!! note "License"
+    VeloServe is open source (MIT). VeloPanel is proprietary: the Community plan is free for
+    1 account and 1 domain, and Pro and Business need a [license key](https://veloserve.io/pricing).
+    The installer shows the terms and asks you to accept them.
+
+!!! warning "VeloPanel manages the VeloServe configuration"
+    If VeloServe is already installed, its `veloserve.toml` is kept as a backup and replaced.
+
+### Without questions
+
+```bash
+export VELOPANEL_ADMIN_PASSWORD='at-least-8-characters'
+curl -sSL https://veloserve.io/install.sh | bash -s -- --with-panel --unattended --accept-license
+```
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `VELOPANEL_ADMIN_PASSWORD` | required | Admin password |
+| `VELOPANEL_ADMIN_USER` | `admin` | Admin username |
+| `VELOPANEL_DB` | `mariadb` | `mariadb`, `mysql` or `postgresql` |
+| `VELOPANEL_PORT` | `7070` | Panel port |
+| `VELOPANEL_LICENSE_KEY` | empty | Pro or Business key |
+
+## Install by hand
 
 ### 1. Install VeloServe and the VeloPanel binary
 
-[Install VeloServe](../getting-started/installation.md) first, then copy the VeloPanel binary you
-received into place:
+[Install VeloServe](../getting-started/installation.md) first. Then download the VeloPanel binary
+from the newest `panel-v...` release on
+[GitHub](https://github.com/veloserve/veloserve/releases), check it against its `.sha256` file, and
+copy it into place:
 
 ```bash
-install -m 755 velopanel-linux-x86_64 /usr/local/bin/velopanel   # or velopanel-linux-aarch64
+install -m 755 velopanel-vX.Y.Z-linux-x86_64 /usr/local/bin/velopanel   # or linux-aarch64
 ```
 
 ### 2. Create directories
