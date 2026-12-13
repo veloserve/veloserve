@@ -21,7 +21,8 @@ GITHUB_REPO="veloserve/veloserve"
 # Releases are signed with a private key that is not stored on GitHub, so files changed there are
 # refused here. Written by scripts/sign-release.sh new-key.
 RELEASE_KEY="-----BEGIN PUBLIC KEY-----
-@RELEASE_KEY@
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8kiBhCkwD6Z0QuYkb8vP2NasHzeU
+s+xSHtRA93+DBf6/Bdczgqw+Rm6RwPdJCYv9gFbDCVH8GN17iaP7oNPsFA==
 -----END PUBLIC KEY-----"
 
 # ask, yes or no
