@@ -182,7 +182,7 @@ Click **+ Provision SSL** to open the modal:
 
 VeloPanel uses the built-in ACME client to:
 
-- Register with Let's Encrypt (using the configured `acme_email`)
+- Register with Let's Encrypt
 - Place HTTP-01 challenge files in the domain's webroot
 - Obtain and save the certificate and private key
 - Update the VeloServe vhost config with SSL paths
@@ -191,7 +191,6 @@ VeloPanel uses the built-in ACME client to:
 !!! note "Requirements"
     - The domain's DNS must point to your server
     - Port 80 must be accessible from the internet
-    - `acme_email` must be set in the VeloPanel config
 
 ### Auto-Renewal
 

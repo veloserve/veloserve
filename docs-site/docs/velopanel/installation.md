@@ -40,6 +40,7 @@ curl -sSL https://veloserve.io/install.sh | bash -s -- --with-panel --unattended
 | `VELOPANEL_DB` | `mariadb` | `mariadb`, `mysql` or `postgresql` |
 | `VELOPANEL_PORT` | `7070` | Panel port |
 | `VELOPANEL_LICENSE_KEY` | empty | Pro or Business key |
+| `VELOPANEL_HOSTNAME` | empty | Name of the panel, such as `panel.example.com`. It must point to this server; the panel then gets a Let's Encrypt certificate for it |
 
 ## Install by hand
 
@@ -162,7 +163,7 @@ curl -s http://localhost:7070/api/auth/setup \
 | `server_hostname` | (auto-detected) | Server hostname |
 | `home_base` | `/home` | Base directory for account home dirs |
 | `veloserve_config_path` | `/etc/veloserve/veloserve.toml` | Path to VeloServe config |
-| `acme_email` | (empty) | Email for Let's Encrypt registration |
+| `acme_email` | (empty) | Address Let's Encrypt may contact; optional |
 | `acme_staging` | `false` | Use Let's Encrypt staging environment |
 | `max_accounts_free` | `1` | Max accounts on community tier |
 | `max_domains_free` | `1` | Max domains on community tier |
