@@ -151,6 +151,9 @@ jobs:
         with:
           files: artifacts/**/*
           generate_release_notes: true
+          # install.sh refuses unsigned releases. `scripts/sign-release.sh release <tag>` signs it on
+          # the maintainer's computer and makes it public.
+          draft: true
           body: |
             ## VeloServe ${{ github.ref_name }}
 

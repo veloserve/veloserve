@@ -15,7 +15,7 @@ curl -sSL https://veloserve.io/install.sh | bash -s -- --with-panel
 ```
 
 The installer asks for the database, the panel port and an admin account, installs VeloServe and
-VeloPanel, and starts both. The panel is then at `http://your-server:7070`. Without `--with-panel`
+VeloPanel, and starts both. The panel is then at `https://your-server:7070`. Without `--with-panel`
 the same command asks whether to install VeloServe alone or with VeloPanel.
 
 !!! note "License"
@@ -47,8 +47,8 @@ curl -sSL https://veloserve.io/install.sh | bash -s -- --with-panel --unattended
 
 [Install VeloServe](../getting-started/installation.md) first. Then download the VeloPanel binary
 from the newest `panel-v...` release on
-[GitHub](https://github.com/veloserve/veloserve/releases), check it against its `.sha256` file, and
-copy it into place:
+[GitHub](https://github.com/veloserve/veloserve/releases), [check its
+signature](../getting-started/installation.md#check-the-signature), and copy it into place:
 
 ```bash
 install -m 755 velopanel-vX.Y.Z-linux-x86_64 /usr/local/bin/velopanel   # or linux-aarch64
