@@ -17,6 +17,12 @@ VERSION="${VELOSERVE_VERSION:-latest}"
 INSTALL_DIR="${VELOSERVE_INSTALL_DIR:-/usr/local/bin}"
 GITHUB_REPO="veloserve/veloserve"
 
+# Releases are signed with a private key that is not stored on GitHub, so files changed there are
+# refused here. Written by scripts/sign-release.sh new-key.
+RELEASE_KEY="-----BEGIN PUBLIC KEY-----
+@RELEASE_KEY@
+-----END PUBLIC KEY-----"
+
 echo -e "${BLUE}"
 echo "  ⚡ VeloServe Installer"
 echo "  High-performance web server with embedded PHP"
@@ -51,9 +57,52 @@ detect_platform() {
     echo "${os}-${arch}"
 }
 
+die() {
+    echo -e "${RED}Error: $*${NC}" >&2
+    exit 1
+}
+
+# fetch <url> <file, or - for stdout>
+fetch() {
+    if command -v curl &> /dev/null; then
+        curl -fsSL -o "$2" "$1"
+    elif command -v wget &> /dev/null; then
+        wget -q -O "$2" "$1"
+    else
+        die "curl or wget is required"
+    fi
+}
+
+require_openssl() {
+    command -v openssl &> /dev/null || \
+        die "openssl is required to check the signature of the download. Install it (for example: dnf install openssl, or apt-get install openssl) and run this again."
+}
+
+# Stops unless <dir>/<file> is listed in the release's SHA256SUMS and that list is signed with
+# RELEASE_KEY. File names contain the version, so files of an older release do not pass as a newer one.
+verify_download() {
+    local dir="$1" file="$2" base_url="$3" expected actual
+
+    fetch "${base_url}/SHA256SUMS" "${dir}/SHA256SUMS" && \
+        fetch "${base_url}/SHA256SUMS.sig" "${dir}/SHA256SUMS.sig" || \
+        die "this release has no signature, so it cannot be checked. Nothing was installed."
+
+    printf '%s\n' "${RELEASE_KEY}" > "${dir}/release-key.pem"
+    openssl dgst -sha256 -verify "${dir}/release-key.pem" -signature "${dir}/SHA256SUMS.sig" \
+        "${dir}/SHA256SUMS" &> /dev/null || \
+        die "the signature of this release is not valid. Nothing was installed. Please report this: https://github.com/${GITHUB_REPO}/issues"
+
+    expected=$(awk -v file="${file}" '$2 == file { print $1 }' "${dir}/SHA256SUMS")
+    actual=$(openssl dgst -sha256 -r "${dir}/${file}" | cut -d' ' -f1)
+    if [ -z "${expected}" ] || [ "${expected}" != "${actual}" ]; then
+        die "${file} is not the file that was signed. Nothing was installed. Please report this: https://github.com/${GITHUB_REPO}/issues"
+    fi
+    echo -e "${GREEN}✓ Signature checked${NC}"
+}
+
 # Get the latest release version from GitHub
 get_latest_version() {
-    curl -sSL "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" | \
+    fetch "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" - | \
         grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
 }
 
@@ -86,27 +135,16 @@ install_veloserve() {
     esac
 
     local filename="veloserve-${version}-${target}${archive_ext}"
-    local download_url="https://github.com/${GITHUB_REPO}/releases/download/${version}/${filename}"
+    local base_url="https://github.com/${GITHUB_REPO}/releases/download/${version}"
+    local download_url="${base_url}/${filename}"
 
     echo -e "${BLUE}→ Downloading from: ${download_url}${NC}"
 
-    # Download
-    if command -v curl &> /dev/null; then
-        curl -fsSL -o "${tmp_dir}/${filename}" "${download_url}" || {
-            echo -e "${YELLOW}⚠ Pre-built binary not found. Trying to build from source...${NC}"
-            install_from_source
-            return
-        }
-    elif command -v wget &> /dev/null; then
-        wget -q -O "${tmp_dir}/${filename}" "${download_url}" || {
-            echo -e "${YELLOW}⚠ Pre-built binary not found. Trying to build from source...${NC}"
-            install_from_source
-            return
-        }
-    else
-        echo -e "${RED}Error: curl or wget is required${NC}"
-        exit 1
-    fi
+    # No fallback to a source build here: whoever can delete the binary could then also choose the
+    # source that gets built.
+    require_openssl
+    fetch "${download_url}" "${tmp_dir}/${filename}" || die "download failed: ${download_url}"
+    verify_download "${tmp_dir}" "${filename}" "${base_url}"
 
     # Extract
     echo -e "${BLUE}→ Extracting...${NC}"
@@ -238,6 +276,9 @@ main() {
     else
         version="${VERSION}"
     fi
+
+    # It becomes part of file names and URLs.
+    [[ "${version}" =~ ^[A-Za-z0-9._-]+$ ]] || die "not a release version: ${version}"
 
     # Install
     install_veloserve "${platform}" "${version}"

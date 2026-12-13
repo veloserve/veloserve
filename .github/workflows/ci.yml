@@ -52,6 +52,27 @@ jobs:
       - name: Integration test (custom error pages)
         run: cargo test --test error_pages
 
+  installer:
+    name: Installer
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Shellcheck
+        run: shellcheck -S warning scripts/sign-release.sh tests/*.sh
+
+      - name: Signature checks
+        run: tests/install_signature.sh
+
+      # Without it the published installer would refuse every release.
+      - name: Release key is set
+        run: |
+          cmp scripts/install.sh website/install.sh
+          openssl pkey -pubin -noout -in website/release-key.pem
+          grep -qF "$(sed -n 2p website/release-key.pem)" scripts/install.sh
+
   security:
     name: Dependency Audit
     runs-on: ubuntu-latest

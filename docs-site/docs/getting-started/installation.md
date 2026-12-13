@@ -46,6 +46,20 @@ veloserve --version
 .\veloserve.exe --version
 ```
 
+### Check the signature
+
+Every release contains `SHA256SUMS`, a list of its files, and `SHA256SUMS.sig`, a signature made with
+a key that is not stored on GitHub. The installer checks both. For a manual download, put both next to
+the downloaded file and run:
+
+```bash
+curl -LO https://veloserve.io/release-key.pem
+openssl dgst -sha256 -verify release-key.pem -signature SHA256SUMS.sig SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+The first check must print `Verified OK` and the second `OK` after the name of your file.
+
 ## Build from Source
 
 ### Requirements
