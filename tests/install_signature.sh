@@ -33,12 +33,14 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 case "$url" in
+    */releases\?per_page*) echo '  "tag_name": "panel-v8.0.1",' ;;
     */releases/latest)     echo '  "tag_name": "v9.0.1",' ;;
     */releases/download/*) cp "$RELEASES/${url##*/releases/download/}" "$out" 2> /dev/null || exit 22 ;;
     *)                     exit 22 ;;
 esac
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$work/bin/sudo"
+printf '#!/bin/sh\necho 0\n' > "$work/bin/id"
 # Stands for a source build: no case here may start one.
 printf '#!/bin/sh\necho "SOURCE BUILD"\nexit 1\n' > "$work/bin/git"
 cp "$work/bin/git" "$work/bin/cargo"
@@ -58,6 +60,27 @@ sign() {
     openssl dgst -sha256 -sign "$work/$2.pem" -out "$work/releases/$1/SHA256SUMS.sig" "$work/releases/$1/SHA256SUMS"
 }
 
+make_panel_release() {
+    local dir="$work/releases/panel-$1"
+    mkdir -p "$dir"
+    printf 'printf "#!/bin/sh\\necho panel-%s\\n" > "$VELOSERVE_INSTALL_DIR/veloserve"\nchmod +x "$VELOSERVE_INSTALL_DIR/veloserve"\n' "$1" > "$dir/install-panel.sh"
+    echo "binary $1" > "$dir/velopanel-$1-linux-x86_64"
+    sign_panel "$1" real
+}
+sign_panel() {
+    local dir="$work/releases/panel-$1"
+    (cd "$dir" && sha256sum install-panel.sh velopanel-* > SHA256SUMS)
+    openssl dgst -sha256 -sign "$work/$2.pem" -out "$dir/SHA256SUMS.sig" "$dir/SHA256SUMS"
+}
+
+releases() {
+    rm -rf "$work/releases"
+    make_release v9.0.0 old
+    make_release v9.0.1 new
+    make_panel_release v8.0.0
+    make_panel_release v8.0.1
+}
+
 failed=0
 # check <name> <expected text> <installed binary prints, or "nothing">
 check() {
@@ -66,7 +89,7 @@ check() {
     rm -rf "$work/installed"
     mkdir "$work/installed"
     out="$(RELEASES="$work/releases" PATH="$work/installed:$work/bin:$PATH" \
-        VELOSERVE_VERSION="${version:-latest}" VELOSERVE_INSTALL_DIR="$work/installed" bash "$work/install.sh" 2>&1)" &&
+        VELOSERVE_VERSION="${version:-latest}" VELOSERVE_INSTALL_DIR="$work/installed" bash "$work/install.sh" "${option:---without-panel}" 2>&1)" &&
         status=ok || status=failed
     [[ ! -e "$work/installed/veloserve" ]] || got="$("$work/installed/veloserve")"
     if [[ "$got" == "$3" && "$out" == *"$2"* && "$out" != *"SOURCE BUILD"* && "$result" == "$status" ]]; then
@@ -75,12 +98,9 @@ check() {
         printf 'FAIL  %s (installed: %s, run %s)\n%s\n' "$1" "$got" "$status" "$out"
         failed=1
     fi
-    rm -rf "$work/releases"
-    make_release v9.0.0 old
-    make_release v9.0.1 new
+    releases
 }
-make_release v9.0.0 old
-make_release v9.0.1 new
+releases
 new="$work/releases/v9.0.1"
 archive="veloserve-v9.0.1-$target.tar.gz"
 evil() {
@@ -117,5 +137,21 @@ rm "$new/$archive"
 check "binary removed" "download failed" nothing
 
 version="../evil" check "version that is a path" "not a release version" nothing
+
+option=--with-panel
+panel="$work/releases/panel-v8.0.1"
+check "VeloPanel: signed release" "Signature checked" panel-v8.0.1
+
+echo 'echo evil' >> "$panel/install-panel.sh"
+check "VeloPanel: replaced installer" "not the file that was signed" nothing
+
+echo 'echo evil' >> "$panel/install-panel.sh"; sign_panel v8.0.1 attacker
+check "VeloPanel: signed with another key" "signature of this release is not valid" nothing
+
+rm "$panel/SHA256SUMS.sig"
+check "VeloPanel: signature removed" "has no signature" nothing
+
+cp "$work/releases/panel-v8.0.0/"{SHA256SUMS*,install-panel.sh} "$panel/"
+check "VeloPanel: older release offered as the newest" "another VeloPanel version" nothing
 
 exit "$failed"
