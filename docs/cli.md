@@ -149,6 +149,11 @@ Cache management commands.
 
 #### cache stats
 
+These commands talk to the running server through its control API. They need an
+API token, from `--api-token` or `VELOSERVE_API_TOKEN`, and contact
+`http://127.0.0.1:8080` unless `--api` names another address, such as
+`--api unix:/run/veloserve/http.sock`.
+
 Show cache statistics.
 
 ```bash
@@ -160,17 +165,17 @@ veloserve cache stats
 ```
 Cache Statistics
 ================
-Backend: memory
-Size: 156M / 256M (61%)
-Entries: 4,521
-Hit rate: 94.2%
-Hits: 1,156,789
-Misses: 70,234
+Cache:        on
+Entries:      4521 in memory
+Memory:       156.2 of 512.0 MB
+Memory layer: 115678 hits, 7023 misses
+Disk/Redis:   310 hits, 6713 misses
+Hit rate:     89.4%
 ```
 
 #### cache purge
 
-Purge cache entries.
+Purge cache entries. Give exactly one of these options:
 
 ```bash
 # Purge all
@@ -179,12 +184,12 @@ veloserve cache purge --all
 # Purge specific domain
 veloserve cache purge --domain example.com
 
-# Purge by URL pattern
-veloserve cache purge --pattern "/blog/*"
-
 # Purge by tag
-veloserve cache purge --tag "post-123"
+veloserve cache purge --tag "category_5"
 ```
+
+To purge a single page, use the API:
+`POST /api/v1/cache/purge?domain=example.com&path=/shop`.
 
 #### cache warm
 
@@ -292,8 +297,8 @@ veloserve config test --config /etc/veloserve/wordpress.toml
 # Start WordPress server
 veloserve --config /etc/veloserve/wordpress.toml start
 
-# Purge WordPress cache after update
-veloserve cache purge --tag "wordpress"
+# Purge a WordPress site after an update
+veloserve cache purge --domain example.com
 ```
 
 ### Troubleshooting

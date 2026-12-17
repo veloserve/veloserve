@@ -96,7 +96,9 @@ veloserve config convert-apache --input <FILE> --output <FILE> [--vhosts-only]
 
 ### cache
 
-Cache management commands.
+Cache management commands. They use the control API of the running server, so they
+need an API token, from `--api-token` or `VELOSERVE_API_TOKEN`. Use `--api` if the
+server does not listen on `http://127.0.0.1:8080`.
 
 ```bash
 # Show cache statistics
@@ -108,11 +110,8 @@ veloserve cache purge --all
 # Purge by domain
 veloserve cache purge --domain example.com
 
-# Purge by URL pattern
-veloserve cache purge --pattern "/blog/*"
-
 # Purge by tag
-veloserve cache purge --tag "post-123"
+veloserve cache purge --tag "category_5"
 
 # Warm specific URLs
 veloserve cache warm --url https://example.com/
