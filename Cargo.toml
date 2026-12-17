@@ -16,7 +16,7 @@ default = []
 php-embed = []
 
 [build-dependencies]
-bindgen = "0.69"
+bindgen = "0.73"
 
 [dependencies]
 # Async runtime
