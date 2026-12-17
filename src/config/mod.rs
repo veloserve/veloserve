@@ -39,7 +39,7 @@ pub enum ConfigError {
 }
 
 /// Main configuration structure
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     /// Server settings
     #[serde(default)]
@@ -66,19 +66,6 @@ pub struct Config {
     pub virtualhost: Vec<VirtualHostConfig>,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            php: PhpConfig::default(),
-            cache: CacheConfig::default(),
-            api: ApiConfig::default(),
-            ssl: None,
-            virtualhost: vec![],
-        }
-    }
-}
-
 impl Config {
     /// Load configuration from a TOML file
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
@@ -89,7 +76,7 @@ impl Config {
     }
 
     /// Load configuration from a string
-    pub fn from_str(contents: &str) -> Result<Self, ConfigError> {
+    pub fn from_toml(contents: &str) -> Result<Self, ConfigError> {
         let config: Config = toml::from_str(contents)?;
         config.validate()?;
         Ok(config)
@@ -885,7 +872,7 @@ mod tests {
             default_ttl = 7200
         "#;
 
-        let config = Config::from_str(toml).unwrap();
+        let config = Config::from_toml(toml).unwrap();
         assert_eq!(config.server.listen_display(), "127.0.0.1:9000");
         assert_eq!(config.server.workers, "4");
         assert_eq!(config.php.version, "8.3");
@@ -895,7 +882,7 @@ mod tests {
     #[test]
     fn test_listen_accepts_one_address_or_a_list() {
         let listen = |value: &str| {
-            Config::from_str(&format!("[server]\nlisten = {value}"))
+            Config::from_toml(&format!("[server]\nlisten = {value}"))
                 .map(|config| config.server.listen_display())
                 .map_err(|e| e.to_string())
         };
@@ -925,7 +912,7 @@ mod tests {
             ("rw", false),
         ] {
             let toml = format!("[server]\nunix_socket_mode = \"{mode}\"");
-            assert_eq!(Config::from_str(&toml).is_ok(), valid, "{mode}");
+            assert_eq!(Config::from_toml(&toml).is_ok(), valid, "{mode}");
         }
     }
 
@@ -959,7 +946,7 @@ mod tests {
             max_body_size = "100 megabytes"
         "#;
 
-        let err = Config::from_str(toml).expect_err("unparsable max_body_size must be rejected");
+        let err = Config::from_toml(toml).expect_err("unparsable max_body_size must be rejected");
         assert!(
             err.to_string().contains("max_body_size"),
             "unexpected error: {}",
@@ -974,7 +961,7 @@ mod tests {
             max_body_size = "0"
         "#;
 
-        assert!(Config::from_str(toml).is_err());
+        assert!(Config::from_toml(toml).is_err());
     }
 
     #[test]
@@ -1041,7 +1028,7 @@ mod tests {
             protocols = ["TLSv1.1", "TLSv1.2"]
         "#;
 
-        let err = Config::from_str(toml).expect_err("TLSv1.1 must be rejected, not ignored");
+        let err = Config::from_toml(toml).expect_err("TLSv1.1 must be rejected, not ignored");
         assert!(
             err.to_string().contains("TLSv1.1"),
             "error should name the offending value: {}",
@@ -1058,7 +1045,7 @@ mod tests {
             protocols = []
         "#;
 
-        assert!(Config::from_str(toml).is_err());
+        assert!(Config::from_toml(toml).is_err());
     }
 
     #[test]
@@ -1070,7 +1057,7 @@ mod tests {
             protocols = ["TLSv1.3"]
         "#;
 
-        let config = Config::from_str(toml).expect("TLSv1.3-only is a valid configuration");
+        let config = Config::from_toml(toml).expect("TLSv1.3-only is a valid configuration");
         let ssl = config.ssl.expect("[ssl] section parsed");
         assert_eq!(ssl.protocol_versions().unwrap(), vec![TlsVersion::Tls13]);
     }
@@ -1083,7 +1070,7 @@ mod tests {
             key = "/etc/veloserve/ssl/key.pem"
         "#;
 
-        let config = Config::from_str(toml).expect("protocols is optional");
+        let config = Config::from_toml(toml).expect("protocols is optional");
         let ssl = config.ssl.expect("[ssl] section parsed");
         assert_eq!(
             ssl.protocol_versions().unwrap(),
@@ -1100,7 +1087,7 @@ mod tests {
             error_pages = { 404 = "/404.html", 500 = "/500.html" }
         "#;
 
-        let config = Config::from_str(toml).unwrap();
+        let config = Config::from_toml(toml).unwrap();
         let vhost = &config.virtualhost[0];
         assert_eq!(
             vhost.error_pages.get(&404).map(String::as_str),
@@ -1120,7 +1107,7 @@ mod tests {
             root = "/var/www/html"
         "#;
 
-        let config = Config::from_str(toml).unwrap();
+        let config = Config::from_toml(toml).unwrap();
         assert!(config.virtualhost[0].error_pages.is_empty());
     }
 
@@ -1138,7 +1125,7 @@ mod tests {
             );
 
             assert!(
-                Config::from_str(&toml).is_err(),
+                Config::from_toml(&toml).is_err(),
                 "error_pages key '{}' should be rejected",
                 key
             );

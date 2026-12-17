@@ -384,7 +384,7 @@ impl RequestHandler {
                 // The directory passed the containment check, but the index
                 // file inside it can still be a symlink pointing out of the
                 // document root.
-                if index_path.is_file() && is_within_doc_root(&doc_root, &index_path) {
+                if index_path.is_file() && is_within_doc_root(doc_root, &index_path) {
                     let index_uri = format!("{}/{}", path.trim_end_matches('/'), index);
 
                     if self.is_php_file(&index_path) {
@@ -432,7 +432,7 @@ impl RequestHandler {
         if self.php_pool.is_available() {
             // Try /index.php with the original URI as PATH_INFO
             let front_controller = doc_root.join("index.php");
-            if front_controller.is_file() && is_within_doc_root(&doc_root, &front_controller) {
+            if front_controller.is_file() && is_within_doc_root(doc_root, &front_controller) {
                 debug!(
                     "Using front controller pattern: index.php with PATH_INFO={}",
                     path
@@ -699,20 +699,6 @@ impl RequestHandler {
     }
 
     /// Serve a static file
-    async fn serve_static(
-        &self,
-        req: &Request<hyper::body::Incoming>,
-        path: &Path,
-    ) -> Result<Response<Full<Bytes>>> {
-        // Only GET and HEAD for static files
-        if req.method() != Method::GET && req.method() != Method::HEAD {
-            return self.method_not_allowed();
-        }
-
-        self.static_handler.serve(path).await
-    }
-
-    /// Serve a static file (using request parts)
     async fn serve_static_parts(
         &self,
         req_parts: &hyper::http::request::Parts,

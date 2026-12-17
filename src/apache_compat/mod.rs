@@ -105,7 +105,7 @@ impl ApacheConfig {
     }
 
     /// Parse Apache configuration from string
-    pub fn from_str(content: &str) -> ParseResult<Self> {
+    pub fn parse(content: &str) -> ParseResult<Self> {
         let parser = ApacheConfigParser::new();
         parser.parse(content)
     }
@@ -137,7 +137,7 @@ mod tests {
 </VirtualHost>
 "#;
 
-        let result = ApacheConfig::from_str(config);
+        let result = ApacheConfig::parse(config);
         assert!(result.is_ok());
 
         let apache_config = result.unwrap();
@@ -162,7 +162,7 @@ mod tests {
 </VirtualHost>
 "#;
 
-        let result = ApacheConfig::from_str(config);
+        let result = ApacheConfig::parse(config);
         assert!(result.is_ok());
 
         let apache_config = result.unwrap();
@@ -191,7 +191,7 @@ mod tests {
 </VirtualHost>
 "#;
 
-        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        let apache_config = ApacheConfig::parse(config).expect("config parses");
         assert_eq!(apache_config.virtual_hosts.len(), 2);
 
         let first = &apache_config.virtual_hosts[0];
@@ -217,7 +217,7 @@ mod tests {
 </IfModule>
 "#;
 
-        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        let apache_config = ApacheConfig::parse(config).expect("config parses");
         assert_eq!(apache_config.virtual_hosts.len(), 1);
 
         let vhost = apache_config
@@ -241,7 +241,7 @@ mod tests {
 </VirtualHost>
 "#;
 
-        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        let apache_config = ApacheConfig::parse(config).expect("config parses");
         let vhost = &apache_config.virtual_hosts[0];
 
         assert_eq!(vhost.document_root, Some(PathBuf::from("/var/www/html")));
@@ -254,7 +254,7 @@ mod tests {
     ServerName example.com
 "#;
 
-        let err = ApacheConfig::from_str(config).expect_err("unclosed block is a syntax error");
+        let err = ApacheConfig::parse(config).expect_err("unclosed block is a syntax error");
         assert!(matches!(err, ApacheParseError::UnclosedBlock));
     }
 
@@ -267,7 +267,7 @@ mod tests {
 </VirtualHost>
 "#;
 
-        let err = ApacheConfig::from_str(config).expect_err("mismatched tag is a syntax error");
+        let err = ApacheConfig::parse(config).expect_err("mismatched tag is a syntax error");
         assert!(matches!(err, ApacheParseError::SyntaxError { line: 4, .. }));
     }
 
@@ -282,7 +282,7 @@ mod tests {
 </VirtualHost>
 "#;
 
-        let apache_config = ApacheConfig::from_str(config).expect("config parses");
+        let apache_config = ApacheConfig::parse(config).expect("config parses");
         let toml = ApacheToVeloServeConverter::new().to_toml_vhosts_only(&apache_config);
 
         assert!(toml.contains("domain = \"example.com\""), "{toml}");
