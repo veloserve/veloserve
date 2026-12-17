@@ -12,6 +12,10 @@
 
 ### VeloServe server
 
+- **PHP responses arrive complete** (#77). In CGI and socket mode, most headers
+  set by PHP were dropped, and images, archives and other files sent by PHP were
+  damaged. Pages that are compressed, or that vary on a header missing from the
+  virtual host's `[virtualhost.cache] vary`, are no longer cached.
 - **VeloServe can listen on Unix domain sockets** (#51), for use behind a local
   reverse proxy without opening a port: `listen = "unix:/run/veloserve/http.sock"`.
   `listen` also accepts a list, so TCP and Unix sockets can be used together, and
