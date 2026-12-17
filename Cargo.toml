@@ -71,7 +71,7 @@ redis = "0.25"
 
 # PHP process management (Unix only)
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.27", features = ["process", "signal"] }
+nix = { version = "0.32", features = ["process", "signal"] }
 
 [dependencies.tempfile]
 version = "3.9"
