@@ -1,8 +1,8 @@
 # VeloServe Web Server
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.5-blue" alt="Version">
-  <img src="https://img.shields.io/badge/rust-1.70%2B-orange" alt="Rust">
+  <img src="https://img.shields.io/badge/version-1.0.6-blue" alt="Version">
+  <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/php-embedded-purple" alt="PHP">
 </p>
@@ -12,7 +12,7 @@
   <a href="https://ona.com/#https://github.com/veloserve/veloserve"><img src="https://img.shields.io/badge/Open%20in-Ona-ff6b35?logo=cloud" alt="Open in Ona"></a>
 </p>
 
-A high-performance web server designed as a modern alternative to LiteSpeed/Nginx/Apache, featuring integrated PHP processing, intelligent caching, and optimized support for popular CMS and eCommerce platforms like WordPress and Magento.
+A web server written in Rust, built as an alternative to LiteSpeed, Nginx and Apache. It runs PHP without PHP-FPM, has a page cache built in, and comes with a cache plugin for WordPress.
 
 ---
 
@@ -51,7 +51,7 @@ Don't want to compile? Download a pre-built binary for your platform:
 | Platform | Architecture | Download | Notes |
 |----------|--------------|----------|-------|
 | **Linux** | x86_64 | [veloserve-linux-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz) | Standard build (PHP-CGI) |
-| **Linux** | x86_64 | [veloserve-linux-x86_64-php-embed.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu-php-embed.tar.gz) | **High-performance PHP SAPI** |
+| **Linux** | x86_64 | [veloserve-linux-x86_64-php-embed.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu-php-embed.tar.gz) | PHP embedded in the server |
 | **Linux** | ARM64 | [veloserve-linux-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-aarch64-unknown-linux-gnu.tar.gz) | Raspberry Pi, AWS Graviton |
 | **macOS** | Intel | [veloserve-macos-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-apple-darwin.tar.gz) | Intel Macs |
 | **macOS** | Apple Silicon | [veloserve-macos-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-aarch64-apple-darwin.tar.gz) | M1/M2/M3 Macs |
@@ -90,8 +90,8 @@ Expand-Archive -Path "veloserve.zip" -DestinationPath "."
 
 | Build | Use Case | Requirements |
 |-------|----------|--------------|
-| **Standard** | Development, simple sites | `php-cgi` installed |
-| **PHP Embed** | Production, WordPress, high-traffic | `libphp-embed` installed |
+| **Standard** | Most sites | `php-cgi` installed |
+| **PHP Embed** | PHP inside the server process | `libphp-embed` installed |
 
 For PHP Embed builds, install the PHP embed library:
 ```bash
@@ -238,7 +238,7 @@ cd veloserve
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # Install PHP (Ubuntu/Debian)
-sudo apt install php php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip
+sudo apt install php-cgi php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip
 
 # Build
 cargo build
@@ -263,16 +263,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed development instructions.
 
 ## 🚀 Core Philosophy
 
-- **Zero external dependencies for PHP** - Built-in PHP interpreter eliminates PHP-FPM overhead
-- **Intelligent caching** - Application-aware caching with automatic invalidation
-- **Performance-first** - Designed for high-traffic e-commerce and content sites
-- **Simple deployment** - Single binary with minimal configuration
+- **No PHP-FPM to manage** - VeloServe runs PHP itself, through `php-cgi` or embedded
+- **Caching built in** - Pages are cached by the server and purged by tag, domain or path
+- **Simple deployment** - One binary and one configuration file
 
 ---
 
 ## 🐘 Two Ways to Run VeloServe
 
-VeloServe v1.0 supports **two PHP execution modes**. Choose based on your needs:
+VeloServe has **two main PHP execution modes**. A third, socket mode, is described [below](#1-integrated-php). Choose based on your needs:
 
 ### 🔵 Mode 1: CGI Mode (Simple & Portable)
 
@@ -304,14 +303,14 @@ cargo build --release
 
 | Pros | Cons |
 |------|------|
-| ✅ Simple setup | ⚠️ Process overhead per request |
-| ✅ Works with any PHP | ⚠️ ~50ms latency per request |
+| ✅ Simple setup | ⚠️ A new process for every request |
+| ✅ Works with any PHP | ⚠️ Slower for uncached pages |
 | ✅ All extensions work | ⚠️ Requires php-cgi installed |
 | ✅ Easy debugging | |
 
 ---
 
-### 🚀 Mode 2: Embedded SAPI Mode (Maximum Performance)
+### 🚀 Mode 2: Embedded SAPI Mode (In-Process PHP)
 
 ```bash
 # Install PHP embed library (Ubuntu/Debian)
@@ -331,32 +330,21 @@ cargo build --release --features php-embed
 │  ┌─────────────────────────────┐    │
 │  │   HTTP Server (Hyper)       │    │
 │  └──────────┬──────────────────┘    │
-│             │ FFI call (zero-copy)  │
+│             │ FFI call              │
 │  ┌──────────▼──────────────────┐    │
 │  │   libphp.so (embedded)      │    │
 │  │   - PHP runs in-process     │    │
 │  │   - No fork/exec overhead   │    │
-│  │   - Shared memory           │    │
+│  │   - One PHP worker thread   │    │
 │  └─────────────────────────────┘    │
 └─────────────────────────────────────┘
 ```
 
 | Pros | Cons |
 |------|------|
-| 🚀 10-100x faster than CGI | 📋 Requires libphp-embed |
-| 🚀 ~1ms latency per request | 📋 Larger binary size |
-| 🚀 Single binary deployment | 📋 PHP version locked at compile |
-| 🚀 True "integrated PHP engine" | |
-
----
-
-### 📊 Performance Comparison
-
-| Mode | Requests/sec | Latency | Memory |
-|------|-------------|---------|--------|
-| CGI Mode | ~500 req/s | ~50ms | Low (on-demand) |
-| **SAPI Mode** | **~10,000 req/s** | **~1ms** | Medium (persistent) |
-| PHP-FPM (reference) | ~2,000 req/s | ~10ms | Medium |
+| 🚀 No new process per request | 📋 Requires libphp-embed |
+| 🚀 No `php-cgi` needed | 📋 PHP version fixed when compiling |
+| | 📋 Runs one PHP request at a time |
 
 ---
 
@@ -365,95 +353,60 @@ cargo build --release --features php-embed
 | Use Case | Recommended Mode |
 |----------|------------------|
 | Development / Testing | CGI Mode |
-| Production (low traffic) | CGI Mode |
-| Production (high traffic) | **SAPI Mode** |
-| WordPress / Magento | **SAPI Mode** |
+| Production, mostly cached pages | Either |
+| Many uncached PHP requests at once | CGI Mode (uses several processes) |
+| Short PHP requests, one after another | **SAPI Mode** |
 | Serverless / Lambda | CGI Mode |
-| Docker containers | Either (SAPI for performance) |
+| Docker containers | Either |
 
 ---
 
 ## ✨ Key Features
 
-### 1. Integrated PHP Engine
+### 1. Integrated PHP
 
-- **CGI Mode**: Process pool with `php-cgi` - works everywhere, easy setup
-- **SAPI Mode** ✅: Embedded `libphp` via FFI - **10-100x faster**, now working!
-- No PHP-FPM required - direct process integration
-- Thread-safe execution with dedicated PHP worker thread
-- Support for PHP 7.4, 8.0, 8.1, 8.2, 8.3+
-- Full WordPress support including admin dashboard, sessions, and cookies
-- Configurable error logging with dedicated `error_log` option
+- **CGI mode**: runs `php-cgi`, with a limit on concurrent processes. Works with any installed PHP version
+- **Socket mode**: `vephp`, a separate worker, runs PHP as another user and only inside the directories you allow
+- **SAPI mode**: `libphp` embedded in the server, on its own PHP thread
+- Execution time and memory limits, and a configurable `error_log`
 
-### 2. Built-in Caching System
+### 2. Built-in Page Cache
 
-#### Multi-Layer Cache Architecture
+- Two layers: memory with a size limit, and disk or Redis behind it
+- Purge everything, or by tag, domain or path, through the [REST API](#rest-api)
+- Only anonymous `GET` requests for HTML pages are cached. Requests with a login, session or WooCommerce cookie, or with a query string, always reach PHP
+- `Set-Cookie`, `Cache-Control: private` and `no-store` keep a page out of the cache
+- Per virtual host: lifetime, excluded paths, and request headers to vary on
+- Cache warming, on a schedule or on request
 
-```
-Request → Edge Cache → Page Cache → Object Cache → Origin
-```
+### 3. WordPress
 
-**Cache Types:**
-- **Page Cache**: Full HTML caching with smart invalidation
-- **Object Cache**: In-memory object storage (Magento blocks, WordPress transients)
-- **Static Asset Cache**: CSS, JS, images with aggressive TTLs
-- **Edge Cache**: Distributed caching support (future: CDN integration)
+- Runs WordPress, including the dashboard, sessions and permalinks
+- The [VeloServe Cache plugin](wordpress-plugin/README.md) purges pages when content changes
 
-**Cache Storage Backends:**
-- Memory-mapped files (default, fastest)
-- Redis integration (optional, for distributed setups)
-- Disk-based cache with compression
-
-### 3. WordPress Optimization
-
-**Features:**
-- Automatic detection of WordPress installation
-- REST API caching with intelligent invalidation
-- WooCommerce cart/checkout bypass
-- Logged-in user detection (no caching for admin/logged users)
-- Cache tags for taxonomy/post relationships
-- Purge hooks integration (plugin API compatible)
-- CDN support (CloudFlare, CloudFront)
-
-**Configuration Example:**
 ```toml
-[wordpress]
+[[virtualhost]]
+domain = "example.com"
+root = "/var/www/example.com"
+platform = "wordpress"
+
+[virtualhost.cache]
 enable = true
-cache_ttl = 3600
-cache_mobile_separate = true
-cache_logged_in = false
-vary_cookies = ["wordpress_logged_in*", "wp-postpass*"]
-exclude_urls = ["/wp-admin/*", "/cart/*", "/checkout/*", "/my-account/*"]
+ttl = 3600
+exclude = ["/wp-admin/*", "/wp-login.php", "/cart/*", "/checkout/*", "/my-account/*"]
 ```
 
-### 4. Magento 2 Optimization
+### 4. Server
 
-**Features:**
-- Full Page Cache (FPC) replacement
-- Varnish-compatible ESI support
-- Block-level caching with automatic invalidation
-- Customer session handling
-- Cache warming for category/product pages
-- GraphQL response caching (for PWA Studio)
-- Multi-store support with separate cache pools
+This list describes the current code; Unix sockets and configuration reload arrive with v1.1.0.
 
-**Advanced Features:**
-- Automatic cache tagging based on Magento cache tags
-- Integration with Magento cache invalidation events
-- Support for private content (customer-specific blocks)
-- Shopping cart bypass (similar to LiteSpeed LSCache)
+- HTTP/1.1 and HTTP/2, TLS 1.2 and 1.3 with a certificate per virtual host
+- TCP and Unix sockets
+- Configuration reload without dropping connections
+- Limits for connections, request time and body size
+- Custom error pages
 
-**Configuration Example:**
-```toml
-[magento2]
-enable = true
-cache_ttl = 7200
-esi_support = true
-customer_cookies = ["PHPSESSID", "private_content_version"]
-cache_tags_header = "X-Magento-Tags"
-vary_by_currency = true
-vary_by_store = true
-```
+Not built yet, and listed in the [roadmap](#️-development-roadmap): HTTP/3, automatic certificates, ESI, a Magento module, and request filtering (WAF).
 
 ---
 
@@ -469,14 +422,11 @@ vary_by_store = true
 
 ### PHP Integration
 
-**Process Pool Architecture:**
 ```
-VeloServe → Internal Process Pool → PHP Workers
+VeloServe → php-cgi process (CGI mode)
+VeloServe → Unix socket → vephp → php-cgi process (socket mode)
+VeloServe → libphp in the same process (SAPI mode)
 ```
-
-- Managed worker processes
-- Faster than external PHP-FPM (shared memory communication)
-- Automatic scaling based on load
 
 ### Cache Architecture
 
@@ -514,10 +464,9 @@ VeloServe → Internal Process Pool → PHP Workers
 ```
 
 **Cache Storage:**
-- Hot data: In-memory hash maps with LRU eviction
-- Warm data: Memory-mapped files
-- Cold data: Compressed disk storage
-- Cache keys: Derived from URL, cookies, headers (configurable)
+- Memory: hash map, the least recently used pages are removed first
+- Second layer: files on disk, or Redis (large pages are compressed there)
+- Cache key: host, path, scheme, and the request headers in `vary`
 
 ---
 
@@ -565,47 +514,33 @@ vary = ["Accept-Encoding", "Cookie"]
 
 ---
 
-## 📊 Performance Targets
+## 📊 Performance
 
-### Benchmarks (vs Nginx + PHP-FPM)
+We have not published benchmarks yet, so this page makes no speed claims. To
+measure your own setup, install [wrk](https://github.com/wg/wrk) and run:
 
-| Metric | Target |
-|--------|--------|
-| Static files | 2-3x faster |
-| Dynamic PHP | 40-60% faster (no FPM overhead) |
-| Cached pages | 5-10x faster (integrated cache) |
-| Memory usage | 30-40% lower |
-| Concurrent connections | 50K+ |
-
-### Optimization Features
-
-- HTTP/2 and HTTP/3 (QUIC) support
-- Zero-copy file serving
-- Sendfile() and TCP_CORK optimization
-- Aggressive connection pooling
-- Smart prefetching for static assets
+```bash
+make bench-http
+```
 
 ---
 
 ## 🔒 Security Features
 
-1. **Request filtering**
-   - SQL injection pattern detection
-   - XSS protection headers
-   - Rate limiting per IP/endpoint
-   - Geographic blocking (optional)
+1. **Requests**
+   - Paths and symlinks cannot leave the virtual host's document root
+   - Limits for connections, request time and body size
+   - The control API needs a token
 
-2. **SSL/TLS**
-   - Automatic certificate generation (Let's Encrypt integration)
-   - OCSP stapling
+2. **TLS**
+   - TLS 1.2 and 1.3 only, with forward secrecy
    - Session resumption
-   - Perfect Forward Secrecy
+   - Certificates come from files you provide
 
-3. **PHP Security**
-   - disable_functions enforcement
-   - open_basedir automatic configuration
-   - Upload size limits
-   - Execution timeout protection
+3. **PHP**
+   - Execution timeout and memory limit
+   - Any php.ini setting through `[php] ini_settings`, such as `disable_functions` or `open_basedir`
+   - `vephp` runs only scripts inside the directories you allow
 
 ---
 
@@ -643,26 +578,24 @@ POST /api/v1/cache/purge?path=/shop
 POST /api/v1/cache/purge?tag=category_5
 POST /api/v1/cache/warm?url=/&url=/shop
 POST /api/v1/cache/warm
+POST /api/v1/cache/invalidate
 
 # Server control
 GET  /api/v1/status
-POST /api/v1/reload
 GET  /api/v1/workers
 
 # Analytics
 GET  /api/v1/metrics
 ```
 
+To reload the configuration, use `veloserve config reload` or send `SIGHUP`.
+
 Page-cache responses include `X-Cache: HIT` or `X-Cache: MISS`. By default, only anonymous `GET/HEAD` HTML responses are cached, while requests with auth/session cookies or query strings are bypassed.
 
 ### CLI Tool
 
 ```bash
-# Cache operations
-veloserve cache purge --all
-veloserve cache purge --domain=example.com
-veloserve cache purge --tag=product_123
-veloserve cache stats
+# Cache warming (purge and statistics: use the REST API)
 veloserve cache warm --url=https://example.com/ --url=https://example.com/shop
 veloserve cache warm --urls=warm-targets.txt --api=http://127.0.0.1:8080
 veloserve cache warm --deterministic --api=http://127.0.0.1:8080
@@ -683,20 +616,20 @@ veloserve status
 
 ## 🐘 PHP Support
 
-VeloServe has **integrated PHP support** - no PHP-FPM required! It executes PHP scripts directly using the system PHP binary.
+VeloServe has **integrated PHP support** - no PHP-FPM required! It runs the `php-cgi` installed on your system, or PHP embedded in the server.
 
 ### Quick Setup
 
 ```bash
 # Install PHP with common extensions (Ubuntu/Debian)
-sudo apt install php php-cli php-mysql php-curl php-gd php-mbstring \
+sudo apt install php-cgi php-cli php-mysql php-curl php-gd php-mbstring \
     php-xml php-zip php-intl php-bcmath php-soap php-opcache
 
 # Configure VeloServe to use PHP
 # Edit veloserve.toml:
 [php]
 enable = true
-binary_path = "/usr/bin/php"
+binary_path = "/usr/bin/php-cgi"
 memory_limit = "256M"
 ```
 
@@ -736,25 +669,6 @@ cargo build --release
 sudo cp target/release/veloserve /usr/local/bin/
 ```
 
-### Package Managers (Coming Soon)
-
-```bash
-# Debian/Ubuntu
-apt install veloserve
-
-# RHEL/Rocky
-yum install veloserve
-```
-
-### Docker
-
-```bash
-docker run -d -p 80:80 -p 443:443 \
-  -v /var/www:/var/www \
-  -v /etc/veloserve:/etc/veloserve \
-  veloserve/veloserve:latest
-```
-
 ---
 
 ## 🗺️ Development Roadmap
@@ -762,7 +676,7 @@ docker run -d -p 80:80 -p 443:443 \
 ### Phase 1: MVP ✅
 - [x] Core HTTP server (HTTP/1.1, HTTP/2)
 - [x] Integrated PHP support (CGI mode)
-- [x] PHP Embed SAPI mode (high-performance)
+- [x] PHP embed SAPI mode
 - [x] WordPress full support (login, dashboard, sessions)
 - [x] Configuration system (TOML)
 - [x] PHP error logging configuration
@@ -772,27 +686,30 @@ docker run -d -p 80:80 -p 443:443 \
 ### Phase 2: Enhanced Caching ✅
 - [x] Multi-layer cache system
 - [x] Cache tagging and smart invalidation
-- [x] Magento 2 support (cache invalidation foundations)
+- [x] Cache invalidation API for Magento 2
 - [x] Redis integration
 - [x] Cache warming/preloading
 - [x] WordPress plugin
 
-> Release note: after this branch is merged to prod, publish a new release and rebuild fresh binaries. Phase 1 and Phase 2 introduced substantial WordPress, cache, purge, and tooling changes that should ship together in the next release artifact set.
-
 ### Phase 3: Production Ready
+- [x] REST API
+- [x] Configuration reload
+- [x] Unix domain sockets
+- [x] Basic metrics
+- [ ] Automatic certificates (Let's Encrypt) and OCSP stapling
+- [ ] Request filtering (WAF) and per-IP rate limiting
 - [ ] HTTP/3 (QUIC) support
-- [ ] SSL/TLS automation (Let's Encrypt)
-- [ ] Advanced security features
-- [ ] Magento 2 module
-- [ ] REST API
-- [ ] Monitoring and metrics
-- [ ] Web dashboard
+- [ ] Byte ranges and `sendfile()` for static files
+- [ ] Published benchmarks
+- [ ] Purge and statistics on the command line
+- [ ] Packages for Debian/Ubuntu and RHEL, and a Docker image
 
 ### Phase 4: Advanced Features
 - [ ] Multi-PHP version support
-- [ ] ESI support
+- [ ] Magento 2 module with ESI
+- [ ] Object cache
 - [ ] CDN integration
-- [ ] Geographic routing
+- [ ] Geographic routing and blocking
 - [ ] Load balancing
 - [ ] Cluster mode
 - [ ] Advanced analytics
@@ -814,7 +731,8 @@ veloserve/
 ├── tests/                # Test suites
 ├── examples/             # Example configurations
 ├── docs/                 # Documentation
-├── docker/               # Container images
+├── cpanel/               # cPanel/WHM plugin
+├── wordpress-plugin/     # WordPress cache plugin
 ├── Cargo.toml            # Rust dependencies
 └── README.md             # This file
 ```
@@ -829,9 +747,6 @@ cargo test
 
 # Run with logging
 RUST_LOG=debug cargo test
-
-# Run benchmarks
-cargo bench
 ```
 
 ---
