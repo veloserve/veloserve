@@ -19,7 +19,8 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE, WWW_AUTHENTICATE,
+    HeaderName, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+    LOCATION, SET_COOKIE, VARY, WWW_AUTHENTICATE,
 };
 use hyper::http::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -68,6 +69,8 @@ struct CacheContext {
     domain: String,
     path: String,
     ttl: Duration,
+    /// Request headers that are part of `key`, in lowercase.
+    vary: Vec<String>,
 }
 
 /// Marks a response VeloServe generated itself, so a virtual host's custom
@@ -114,6 +117,27 @@ const UNCACHEABLE_RESPONSE_HEADERS: &[&str] = &[
     // Per-response freshness, meaningless once replayed from cache.
     "age",
     "date",
+];
+
+/// Response headers a PHP script may not set: VeloServe frames the message
+/// itself (RFC 9110 7.6.1) and sends its own `Server`. Everything else is the
+/// application's business and reaches the client.
+///
+/// Names are compared against `HeaderName::as_str()`, which is always lowercase.
+const PHP_HEADERS_NOT_FORWARDED: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    // Derived from the body that is actually sent.
+    "content-length",
+    "server",
+    // A script must not be able to have its own error body swapped for the
+    // virtual host's page.
+    INTERNAL_ERROR_MARKER,
 ];
 
 static INVALIDATION_GUARD: Lazy<InvalidationGuard> = Lazy::new(InvalidationGuard::default);
@@ -579,7 +603,7 @@ impl RequestHandler {
             {
                 Ok(output) => {
                     // Parse PHP output (may contain headers)
-                    self.parse_php_response(&output)
+                    self.parse_php_response(output)
                 }
                 Err(e) => {
                     warn!("PHP execution error: {}", e);
@@ -599,15 +623,10 @@ impl RequestHandler {
         let mut content_type_set = false;
         // Headers is a Vec to support multiple headers with same name (e.g., Set-Cookie)
         for (name, value) in &resp.headers {
-            // A script must not be able to set VeloServe's internal marker and
-            // have its own error body swapped for the virtual host's page.
-            if name.eq_ignore_ascii_case(INTERNAL_ERROR_MARKER) {
-                continue;
+            if let Some((name, value)) = forwardable_php_header(name, value.as_bytes()) {
+                content_type_set |= name == CONTENT_TYPE;
+                builder = builder.header(name, value);
             }
-            if name.eq_ignore_ascii_case("content-type") {
-                content_type_set = true;
-            }
-            builder = builder.header(name.as_str(), value.as_str());
         }
 
         if !content_type_set {
@@ -628,114 +647,54 @@ impl RequestHandler {
             }))
     }
 
-    /// Parse PHP response (headers + body)
+    /// Build the HTTP response from raw php-cgi output (headers + body).
     ///
-    /// PHP CGI can output headers followed by body, separated by a blank line.
-    /// But we need to be careful - only valid HTTP headers should be parsed.
-    fn parse_php_response(&self, output: &str) -> Result<Response<Full<Bytes>>> {
+    /// The body is passed on byte for byte: it may be an image or an archive.
+    fn parse_php_response(&self, output: Vec<u8>) -> Result<Response<Full<Bytes>>> {
+        let output = Bytes::from(output);
         let mut builder = Response::builder();
         let mut status = StatusCode::OK;
-        let mut content_type = "text/html; charset=utf-8".to_string();
-        let mut body = output;
+        let mut content_type = HeaderValue::from_static("text/html; charset=utf-8");
+        let mut body = output.clone();
 
-        // Check if output starts with HTTP headers
-        // Valid headers start with alphanumeric character, not < (HTML) or whitespace
-        let first_char = output.chars().next().unwrap_or(' ');
-        let looks_like_headers = first_char.is_ascii_alphabetic();
+        if let Some((head_len, body_start)) = split_php_output(&output) {
+            body = output.slice(body_start..);
 
-        if looks_like_headers {
-            // Try to find header/body separator
-            let separator_pos = if let Some(pos) = output.find("\r\n\r\n") {
-                Some((pos, 4))
-            } else if let Some(pos) = output.find("\n\n") {
-                // Make sure this isn't just empty lines in HTML/CSS
-                // Headers should be before position ~500 typically
-                if pos < 500 {
-                    Some((pos, 2))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            for line in output[..head_len].split(|byte| *byte == b'\n') {
+                let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                    continue;
+                };
+                let name = String::from_utf8_lossy(&line[..colon]);
+                let name = name.trim();
+                let value = line[colon + 1..].trim_ascii();
 
-            if let Some((pos, skip)) = separator_pos {
-                let headers_part = &output[..pos];
-
-                // Validate that the first line looks like a header (Name: value)
-                let first_line = headers_part.lines().next().unwrap_or("");
-                let has_valid_header = first_line.contains(':')
-                    && !first_line.starts_with('<')
-                    && !first_line.contains('{')
-                    && first_line
-                        .split(':')
-                        .next()
-                        .map(|n| {
-                            n.chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                        })
-                        .unwrap_or(false);
-
-                if has_valid_header {
-                    body = &output[pos + skip..];
-
-                    // Parse headers
-                    for line in headers_part.lines() {
-                        if let Some((name, value)) = line.split_once(':') {
-                            let name = name.trim();
-                            let value = value.trim();
-
-                            // Validate header name
-                            if !name
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                            {
-                                continue;
-                            }
-
-                            match name.to_lowercase().as_str() {
-                                "status" => {
-                                    if let Some(code) = value.split_whitespace().next() {
-                                        if let Ok(code) = code.parse::<u16>() {
-                                            status = StatusCode::from_u16(code)
-                                                .unwrap_or(StatusCode::OK);
-                                        }
-                                    }
-                                }
-                                "content-type" => {
-                                    content_type = value.to_string();
-                                }
-                                "location" => {
-                                    if status == StatusCode::OK {
-                                        status = StatusCode::FOUND;
-                                    }
-                                    builder = builder.header("Location", value);
-                                }
-                                "set-cookie"
-                                | "cache-control"
-                                | "expires"
-                                | "pragma"
-                                | "x-powered-by"
-                                | "x-frame-options"
-                                | "x-content-type-options" => {
-                                    builder = builder.header(name, value);
-                                }
-                                _ => {
-                                    // Skip unknown headers from PHP to avoid issues
-                                }
-                            }
-                        }
+                if name.eq_ignore_ascii_case("status") {
+                    if let Some(code) = value.split(|byte| *byte == b' ').next() {
+                        status = StatusCode::from_bytes(code).unwrap_or(status);
                     }
+                    continue;
                 }
+
+                let Some((name, value)) = forwardable_php_header(name, value) else {
+                    continue;
+                };
+                if name == CONTENT_TYPE {
+                    content_type = value;
+                    continue;
+                }
+                if name == LOCATION && status == StatusCode::OK {
+                    status = StatusCode::FOUND;
+                }
+                builder = builder.header(name, value);
             }
         }
 
         builder
             .status(status)
-            .header("Content-Type", &content_type)
+            .header(CONTENT_TYPE, content_type)
             .header("Server", crate::SERVER_NAME)
             .header("X-Powered-By", format!("VeloServe/{}", crate::VERSION))
-            .body(Full::new(Bytes::from(body.to_string())))
+            .body(Full::new(body))
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
 
@@ -1542,6 +1501,15 @@ impl RequestHandler {
             domain: host,
             path: path.to_string(),
             ttl: Duration::from_secs(ttl),
+            vary: vhost
+                .and_then(|v| v.cache.as_ref())
+                .map(|c| {
+                    c.vary
+                        .iter()
+                        .map(|name| name.trim().to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 
@@ -1662,6 +1630,10 @@ impl RequestHandler {
             .unwrap_or("")
             .to_ascii_lowercase();
         if cache_control.contains("no-store") || cache_control.contains("private") {
+            return Ok(response);
+        }
+
+        if !variant_is_in_cache_key(response.headers(), &context.vary) {
             return Ok(response);
         }
 
@@ -2013,6 +1985,80 @@ impl RequestHandler {
     }
 }
 
+/// Check a header set by a PHP script and convert it, or `None` when it must
+/// not or cannot be sent to the client.
+///
+/// Converting here rather than in the response builder keeps one malformed
+/// header from failing the whole response.
+fn forwardable_php_header(name: &str, value: &[u8]) -> Option<(HeaderName, HeaderValue)> {
+    let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+    if PHP_HEADERS_NOT_FORWARDED.contains(&name.as_str()) {
+        return None;
+    }
+    Some((name, HeaderValue::from_bytes(value).ok()?))
+}
+
+/// Find the end of the header block in php-cgi output.
+///
+/// Returns the length of the block and where the body starts, or `None` when
+/// the output is all body, as it is for the php command line binary.
+fn split_php_output(output: &[u8]) -> Option<(usize, usize)> {
+    /// A bare `\n\n` this far in is more likely to be a blank line in the page.
+    const MAX_LF_HEADER_BYTES: usize = 500;
+
+    if !output.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+
+    let first_line = output.split(|byte| *byte == b'\n').next()?;
+    let colon = first_line.iter().position(|byte| *byte == b':')?;
+    let valid_name = first_line[..colon]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !valid_name || first_line.contains(&b'{') {
+        return None;
+    }
+
+    for (index, _) in output.iter().enumerate().filter(|(_, b)| **b == b'\n') {
+        let rest = &output[index + 1..];
+        if rest.starts_with(b"\r\n") {
+            return Some((index, index + 3));
+        }
+        if rest.starts_with(b"\n") {
+            return (index < MAX_LF_HEADER_BYTES).then_some((index, index + 2));
+        }
+    }
+    None
+}
+
+/// Whether everything the response varies on is part of its cache key.
+///
+/// Otherwise one visitor's variant would be served to all of them.
+/// `key_headers` are the virtual host's `[virtualhost.cache] vary` headers.
+fn variant_is_in_cache_key(headers: &HeaderMap, key_headers: &[String]) -> bool {
+    let in_key = |name: &str| key_headers.iter().any(|header| header == name);
+
+    if headers.contains_key(CONTENT_ENCODING) && !in_key("accept-encoding") {
+        return false;
+    }
+
+    headers.get_all(VARY).iter().all(|value| {
+        String::from_utf8_lossy(value.as_bytes())
+            .to_ascii_lowercase()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .all(|name| match name {
+                "*" => false,
+                // An unencoded body, checked above, suits every client.
+                "accept-encoding" => true,
+                // Requests with a login or session cookie never get here.
+                "cookie" => true,
+                name => in_key(name),
+            })
+    })
+}
+
 /// Percent-decode a request path and reduce it to a relative path that cannot
 /// escape the document root it is joined onto.
 ///
@@ -2257,6 +2303,81 @@ mod tests {
         // A correct prefix must not pass.
         assert!(!constant_time_eq(b"s3cret", b"s3cre"));
         assert!(!constant_time_eq(b"s3cre", b"s3cret"));
+    }
+
+    // --- PHP output (#77) ---
+    #[test]
+    fn php_output_is_split_at_the_first_blank_line() {
+        let crlf = b"Content-Type: text/plain\r\nETag: x\r\n\r\nbody\n\nmore";
+        let (head, body) = split_php_output(crlf).unwrap();
+        assert_eq!(&crlf[..head], b"Content-Type: text/plain\r\nETag: x\r");
+        assert_eq!(&crlf[body..], b"body\n\nmore");
+
+        let lf = b"Status: 404\n\nbody\r\n\r\nmore";
+        let (head, body) = split_php_output(lf).unwrap();
+        assert_eq!(&lf[..head], b"Status: 404");
+        assert_eq!(&lf[body..], b"body\r\n\r\nmore");
+    }
+
+    #[test]
+    fn php_output_without_headers_is_all_body() {
+        for output in [
+            "",
+            "<p>a: b</p>\n\n",
+            "plain text\n\nmore",
+            "body { color: red }\n\n",
+            "Name: no blank line",
+        ] {
+            assert_eq!(split_php_output(output.as_bytes()), None, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn php_cannot_set_framing_or_malformed_headers() {
+        for name in [
+            "Transfer-Encoding",
+            "Content-Length",
+            "CONNECTION",
+            "Server",
+        ] {
+            assert!(forwardable_php_header(name, b"x").is_none(), "{name}");
+        }
+        assert!(forwardable_php_header(INTERNAL_ERROR_MARKER, b"1").is_none());
+        assert!(forwardable_php_header("bad name", b"x").is_none());
+        assert!(forwardable_php_header("X-Bad", b"a\0b").is_none());
+        assert!(forwardable_php_header("X-Good", b"caf\xc3\xa9").is_some());
+    }
+
+    #[test]
+    fn responses_are_cached_only_when_the_key_covers_their_variants() {
+        let covered = |headers: &[(&'static str, &'static str)], key: &[&str]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        HeaderName::from_static(name),
+                        HeaderValue::from_static(value),
+                    )
+                })
+                .collect();
+            let key: Vec<String> = key.iter().map(|name| name.to_string()).collect();
+            variant_is_in_cache_key(&headers, &key)
+        };
+
+        assert!(covered(&[], &[]));
+        assert!(covered(&[("vary", "Accept-Encoding, Cookie")], &[]));
+        assert!(!covered(&[("vary", "*")], &["accept-encoding"]));
+        assert!(!covered(&[("vary", "Accept-Language")], &[]));
+        assert!(covered(
+            &[("vary", "Accept-Language")],
+            &["accept-language"]
+        ));
+        assert!(!covered(&[("vary", "Cookie"), ("vary", "Origin")], &[]));
+        assert!(!covered(&[("content-encoding", "gzip")], &[]));
+        assert!(covered(
+            &[("content-encoding", "gzip")],
+            &["accept-encoding"]
+        ));
     }
 
     // --- document-root containment (#37) ---

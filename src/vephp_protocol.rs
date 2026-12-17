@@ -197,8 +197,9 @@ pub struct PhpResponse {
     pub status_code: u16,
     /// Response headers
     pub headers: HashMap<String, String>,
-    /// Response body (stdout from PHP)
-    pub body: String,
+    /// Response body (stdout from PHP), as bytes because PHP also sends images
+    /// and archives. Encoded the same way as the `String` it used to be.
+    pub body: Vec<u8>,
     /// Error message (if any)
     pub error: Option<String>,
     ///stderr output
@@ -211,12 +212,12 @@ pub struct PhpResponse {
 
 impl PhpResponse {
     /// Create a successful response
-    pub fn ok(body: &str, stderr: &str) -> Self {
+    pub fn ok(body: impl Into<Vec<u8>>, stderr: &str) -> Self {
         Self {
             success: true,
             status_code: 200,
             headers: HashMap::new(),
-            body: body.to_string(),
+            body: body.into(),
             error: None,
             stderr: stderr.to_string(),
             execution_time_ms: 0,
@@ -230,7 +231,7 @@ impl PhpResponse {
             success: false,
             status_code: 500,
             headers: HashMap::new(),
-            body: String::new(),
+            body: Vec::new(),
             error: Some(message.to_string()),
             stderr: message.to_string(),
             execution_time_ms: 0,
@@ -244,7 +245,7 @@ impl PhpResponse {
             success: true,
             status_code: 202,
             headers: HashMap::new(),
-            body: String::new(),
+            body: Vec::new(),
             error: None,
             stderr: String::new(),
             execution_time_ms: 0,

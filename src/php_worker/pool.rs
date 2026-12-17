@@ -185,14 +185,13 @@ pub fn run_php(
 
     match output {
         Ok(result) => {
-            let stdout = String::from_utf8_lossy(&result.stdout);
             let stderr = String::from_utf8_lossy(&result.stderr);
 
             // Same rule as VeloServe's CGI mode: output wins over the exit
             // code, so a script that prints an error page and exits non-zero
             // (a PHP fatal with display_errors on) still reaches the client.
             if result.status.success() || !result.stdout.is_empty() {
-                PhpResponse::ok(&stdout, &stderr)
+                PhpResponse::ok(result.stdout, &stderr)
             } else {
                 PhpResponse::error(&format!(
                     "PHP exit code {:?}: {}",

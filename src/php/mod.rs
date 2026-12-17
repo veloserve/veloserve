@@ -371,7 +371,7 @@ impl PhpPool {
         path_info: &str,
         body: &[u8],
         conn: &ConnectionInfo,
-    ) -> Result<String> {
+    ) -> Result<Vec<u8>> {
         if !self.is_available() {
             return Err(anyhow!("PHP support is not available"));
         }
@@ -432,7 +432,7 @@ impl PhpPool {
         path_info: &str,
         body: &[u8],
         conn: &ConnectionInfo,
-    ) -> Result<String> {
+    ) -> Result<Vec<u8>> {
         use crate::vephp_protocol::{
             read_frame_async, write_frame_async, PhpRequest as VephpRequest,
             PhpResponse as VephpResponse,
@@ -646,7 +646,7 @@ impl PhpPool {
         path_info: &str,
         body: &[u8],
         conn: &ConnectionInfo,
-    ) -> Result<String> {
+    ) -> Result<Vec<u8>> {
         debug!(
             "Executing PHP CGI: {} (script_name={}, path_info={}, body_len={})",
             script_path.display(),
@@ -735,7 +735,7 @@ impl PhpPool {
             return Err(anyhow!("PHP script failed: {}", stderr));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok(output.stdout)
     }
 
     /// Internal: Execute PHP with minimal environment
