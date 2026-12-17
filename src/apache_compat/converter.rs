@@ -2,15 +2,11 @@
 //!
 //! Converts parsed Apache configuration to VeloServe TOML format.
 
-use std::collections::HashMap;
-
 use crate::apache_compat::{ApacheConfig, ApacheVirtualHost};
 use crate::config::{Config, VirtualHostConfig};
 
 /// Converts Apache configuration to VeloServe configuration
 pub struct ApacheToVeloServeConverter {
-    /// Default values for missing directives
-    defaults: HashMap<String, String>,
     /// Enable strict mode (fail on unsupported directives)
     strict: bool,
 }
@@ -18,15 +14,7 @@ pub struct ApacheToVeloServeConverter {
 impl ApacheToVeloServeConverter {
     /// Create a new converter
     pub fn new() -> Self {
-        let mut defaults = HashMap::new();
-        defaults.insert("port".to_string(), "80".to_string());
-        defaults.insert("php_memory_limit".to_string(), "256M".to_string());
-        defaults.insert("php_max_execution_time".to_string(), "30".to_string());
-
-        Self {
-            defaults,
-            strict: false,
-        }
+        Self { strict: false }
     }
 
     /// Enable strict mode

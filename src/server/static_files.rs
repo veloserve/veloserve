@@ -275,12 +275,10 @@ impl StaticFileHandler {
             // 1 year cache for static assets (like Nginx)
             "public, max-age=31536000, immutable"
         }
-        // HTML files - allow revalidation while enabling server-side page cache.
-        else if mime_type.starts_with("text/html") {
-            "public, max-age=0, must-revalidate"
-        }
-        // JSON/API responses - short cache
-        else if mime_type == "application/json" || mime_type == "application/json; charset=utf-8"
+        // HTML and JSON - allow revalidation while enabling server-side page cache.
+        else if mime_type.starts_with("text/html")
+            || mime_type == "application/json"
+            || mime_type == "application/json; charset=utf-8"
         {
             "public, max-age=0, must-revalidate"
         }

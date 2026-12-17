@@ -77,10 +77,17 @@ impl ResolvesServerCert for VeloServeCertResolver {
 /// A client only speaks HTTP/2 if the server offers `h2` here.
 pub const ALPN_PROTOCOLS: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
+/// rustls has deprecated ring in favour of aws-lc-rs, which needs a C compiler
+/// for every platform we release for. Until that move, ring stays supported.
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub fn build_tls_config(config: &Config) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     let resolver = VeloServeCertResolver::from_config(config)?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crypto_provider());
 
     // Without an [ssl] section there is nowhere to configure protocols — the
     // certs came from the vhosts — so fall back to rustls' safe defaults.
@@ -167,10 +174,10 @@ pub fn can_enable_tls(config: &Config) -> bool {
     config.virtualhost.iter().any(|v| {
         v.ssl_certificate
             .as_ref()
-            .map_or(false, |p| Path::new(p).exists())
+            .is_some_and(|p| Path::new(p).exists())
             && v.ssl_certificate_key
                 .as_ref()
-                .map_or(false, |p| Path::new(p).exists())
+                .is_some_and(|p| Path::new(p).exists())
     })
 }
 
@@ -211,7 +218,7 @@ mod tests {
     fn test_rustls_accepts_a_restricted_version_list() {
         // This is the list `build_tls_config` hands to rustls; a version the
         // provider cannot serve would fail here rather than at handshake time.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         assert!(ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&rustls_versions(&[TlsVersion::Tls13]))
             .is_ok());

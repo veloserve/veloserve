@@ -1386,7 +1386,7 @@ fn now_epoch_secs() -> u64 {
 }
 
 fn to_io_error(err: impl std::fmt::Display) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, err.to_string())
+    std::io::Error::other(err.to_string())
 }
 
 fn hit_rate(hits: u64, misses: u64) -> f64 {
@@ -1618,10 +1618,12 @@ mod tests {
     #[tokio::test]
     async fn test_write_through_and_l1_hit() {
         let dir = tempdir().unwrap();
-        let mut config = CacheConfig::default();
-        config.disk_path = dir.path().to_string_lossy().to_string();
-        config.l1_enabled = true;
-        config.l2_enabled = true;
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let cache = CacheManager::new(&config);
 
@@ -1648,10 +1650,12 @@ mod tests {
     #[tokio::test]
     async fn test_l2_fallback_promotes_to_l1() {
         let dir = tempdir().unwrap();
-        let mut config = CacheConfig::default();
-        config.disk_path = dir.path().to_string_lossy().to_string();
-        config.l1_enabled = true;
-        config.l2_enabled = true;
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let writer = CacheManager::new(&config);
         writer
@@ -1678,10 +1682,12 @@ mod tests {
     #[tokio::test]
     async fn test_headers_survive_both_cache_layers() {
         let dir = tempdir().unwrap();
-        let mut config = CacheConfig::default();
-        config.disk_path = dir.path().to_string_lossy().to_string();
-        config.l1_enabled = true;
-        config.l2_enabled = true;
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let headers = vec![
             ("x-frame-options".to_string(), "SAMEORIGIN".to_string()),
@@ -1721,10 +1727,12 @@ mod tests {
     #[tokio::test]
     async fn test_stale_entry_is_not_served() {
         let dir = tempdir().unwrap();
-        let mut config = CacheConfig::default();
-        config.disk_path = dir.path().to_string_lossy().to_string();
-        config.l1_enabled = true;
-        config.l2_enabled = true;
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let cache = CacheManager::new(&config);
         cache
@@ -1753,10 +1761,12 @@ mod tests {
     #[tokio::test]
     async fn test_layer_toggles() {
         let dir = tempdir().unwrap();
-        let mut l1_only = CacheConfig::default();
-        l1_only.disk_path = dir.path().to_string_lossy().to_string();
-        l1_only.l1_enabled = true;
-        l1_only.l2_enabled = false;
+        let l1_only = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: false,
+            ..CacheConfig::default()
+        };
 
         let cache = CacheManager::new(&l1_only);
         cache
@@ -1767,10 +1777,12 @@ mod tests {
             Some(b"l1".to_vec())
         );
 
-        let mut l2_only = CacheConfig::default();
-        l2_only.disk_path = dir.path().to_string_lossy().to_string();
-        l2_only.l1_enabled = false;
-        l2_only.l2_enabled = true;
+        let l2_only = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: false,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let cache = CacheManager::new(&l2_only);
         cache
@@ -1790,10 +1802,12 @@ mod tests {
     #[tokio::test]
     async fn test_remove_invalidates_l1_and_l2() {
         let dir = tempdir().unwrap();
-        let mut config = CacheConfig::default();
-        config.disk_path = dir.path().to_string_lossy().to_string();
-        config.l1_enabled = true;
-        config.l2_enabled = true;
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let cache = CacheManager::new(&config);
         cache
@@ -1820,10 +1834,12 @@ mod tests {
     #[tokio::test]
     async fn test_purge_by_tag_evicts_only_matching_entries() {
         let dir = tempdir().unwrap();
-        let mut config = CacheConfig::default();
-        config.disk_path = dir.path().to_string_lossy().to_string();
-        config.l1_enabled = true;
-        config.l2_enabled = true;
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let cache = CacheManager::new(&config);
         cache
@@ -1867,10 +1883,12 @@ mod tests {
     #[tokio::test]
     async fn test_purge_by_prefix_evicts_matching_keys() {
         let dir = tempdir().unwrap();
-        let mut config = CacheConfig::default();
-        config.disk_path = dir.path().to_string_lossy().to_string();
-        config.l1_enabled = true;
-        config.l2_enabled = true;
+        let config = CacheConfig {
+            disk_path: dir.path().to_string_lossy().to_string(),
+            l1_enabled: true,
+            l2_enabled: true,
+            ..CacheConfig::default()
+        };
 
         let cache = CacheManager::new(&config);
         cache

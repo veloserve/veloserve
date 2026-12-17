@@ -7,7 +7,6 @@ mod handler;
 mod http2_conn;
 mod listener;
 mod metrics;
-mod router;
 mod state;
 mod static_files;
 pub mod tls;
@@ -15,7 +14,6 @@ pub mod tls;
 pub use cache_warmer::{CacheWarmer, WarmRequestPayload};
 pub use handler::RequestHandler;
 pub use metrics::{ServerMetrics, SERVER_METRICS};
-pub use router::Router;
 pub use state::ReloadTrigger;
 pub use static_files::StaticFileHandler;
 

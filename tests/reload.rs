@@ -299,6 +299,7 @@ fn certificates_are_loaded_and_renewed() -> Result<()> {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(issued.cert.der().clone())?;
+        #[allow(deprecated)] // the same provider as the server
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?

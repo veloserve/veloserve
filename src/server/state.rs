@@ -249,7 +249,7 @@ mod tests {
                 format!("[[virtualhost]]\ndomain = \"{domain}\"\nroot = \"{root}\"\n")
             })
             .collect();
-        Config::from_str(&toml).unwrap()
+        Config::from_toml(&toml).unwrap()
     }
 
     fn hosts(expected: &[&'static str]) -> Changed<'static> {

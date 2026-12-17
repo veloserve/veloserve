@@ -22,20 +22,29 @@
 //! - Or compile PHP with `--enable-embed`
 
 use std::collections::HashMap;
+#[cfg(feature = "php-embed")]
 use std::ffi::CString;
+#[cfg(feature = "php-embed")]
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
+#[cfg(feature = "php-embed")]
 use std::path::PathBuf;
+#[cfg(feature = "php-embed")]
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "php-embed")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "php-embed")]
 use std::sync::mpsc;
+#[cfg(feature = "php-embed")]
 use std::sync::Once;
 #[cfg(feature = "php-embed")]
 use std::thread;
 
+#[cfg(feature = "php-embed")]
 use parking_lot::Mutex;
-use tracing::{debug, error, info, warn};
+#[cfg(feature = "php-embed")]
+use tracing::{debug, error, info};
 
 #[cfg(feature = "php-embed")]
 use super::ffi::bindings as b;
@@ -48,8 +57,11 @@ use parking_lot::Mutex as ParkingMutex;
 // PHP SAPI Runtime
 // ============================================================================
 
+#[cfg(feature = "php-embed")]
 static PHP_INITIALIZED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "php-embed")]
 static PHP_INIT_ONCE: Once = Once::new();
+#[cfg(feature = "php-embed")]
 static PHP_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 #[cfg(feature = "php-embed")]
 static PHP_HOOKS_INSTALLED: Once = Once::new();
@@ -314,8 +326,6 @@ pub struct PhpSapi {
     initialized: bool,
     /// Request counter for statistics
     request_count: AtomicU64,
-    /// Output buffer for capturing PHP output
-    output_buffer: Mutex<Vec<u8>>,
 }
 
 /// Run the PHP worker thread that handles all PHP execution
@@ -388,7 +398,8 @@ fn run_php_worker(rx: mpsc::Receiver<PhpWorkerRequest>, config: PhpEmbedConfig) 
 
         // Assign ini_entries before init
         let module = &raw mut b::php_embed_module;
-        (*module).ini_entries = ini_cstr.as_ptr();
+        // `char *` up to PHP 8.2, `const char *` in later versions.
+        (*module).ini_entries = ini_cstr.as_ptr().cast_mut();
 
         // Write temp ini file to force settings in embed
         let ini_path = EMBED_INI_PATH.get_or_init(|| {
@@ -745,7 +756,6 @@ impl PhpSapi {
         Self {
             initialized: false,
             request_count: AtomicU64::new(0),
-            output_buffer: Mutex::new(Vec::with_capacity(64 * 1024)), // 64KB initial
         }
     }
 

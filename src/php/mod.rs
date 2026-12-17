@@ -864,7 +864,10 @@ impl PhpPool {
 
         #[cfg(not(feature = "php-embed"))]
         {
-            return Err(anyhow!("php-embed feature not compiled"));
+            // Only the embedded build uses these.
+            let _ = (script_path, req_parts, doc_root, script_name);
+            let _ = (path_info, body, conn);
+            Err(anyhow!("php-embed feature not compiled"))
         }
 
         #[cfg(feature = "php-embed")]

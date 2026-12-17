@@ -417,11 +417,12 @@ impl CacheWarmer {
 
     pub fn stats_json(&self) -> serde_json::Value {
         let samples = self.stats.latency_samples.load(Ordering::Relaxed);
-        let avg_latency_ms = if samples == 0 {
-            0
-        } else {
-            self.stats.latency_total_ms.load(Ordering::Relaxed) / samples
-        };
+        let avg_latency_ms = self
+            .stats
+            .latency_total_ms
+            .load(Ordering::Relaxed)
+            .checked_div(samples)
+            .unwrap_or(0);
 
         json!({
             "enabled": self.cache_config.warm_enabled,

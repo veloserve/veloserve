@@ -135,6 +135,7 @@ index = ["index.html"]
     }
 
     async fn tls(&self, alpn: &[&[u8]]) -> Result<TlsStream<TcpStream>> {
+        #[allow(deprecated)] // the same provider as the server
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
