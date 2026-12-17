@@ -61,7 +61,7 @@ impl StaticFileHandler {
         // Get modification time for Last-Modified and ETag
         let modified = metadata.modified().ok();
         let etag = self.generate_etag(path, file_size, modified);
-        let last_modified = modified.map(|t| format_http_date(t));
+        let last_modified = modified.and_then(format_http_date);
 
         // Determine MIME type
         let mime_type = self.guess_mime_type(path);
@@ -301,34 +301,39 @@ impl Default for StaticFileHandler {
     }
 }
 
-/// Format a SystemTime as an HTTP date (RFC 7231)
-fn format_http_date(time: SystemTime) -> String {
-    use chrono::{DateTime, Utc};
-
-    let datetime: DateTime<Utc> = time.into();
-    datetime.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+/// Format a SystemTime as an HTTP date (RFC 9110), or `None` when it is too far
+/// away to have one.
+fn format_http_date(time: SystemTime) -> Option<String> {
+    let time = jiff::Timestamp::try_from(time).ok()?;
+    Some(time.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
 /// Parse an HTTP date string
 fn parse_http_date(s: &str) -> Result<SystemTime> {
-    use chrono::{DateTime, Utc};
-
-    // Try RFC 7231 format first
-    if let Ok(dt) = DateTime::parse_from_str(s, "%a, %d %b %Y %H:%M:%S GMT") {
-        return Ok(dt.with_timezone(&Utc).into());
-    }
-
-    // Try other common formats
-    if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
-        return Ok(dt.with_timezone(&Utc).into());
-    }
-
-    Err(anyhow!("Invalid date format"))
+    let time = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(s)?;
+    Ok(time.try_into()?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn http_dates_round_trip() {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
+        let text = "Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(format_http_date(time).as_deref(), Some(text));
+        assert_eq!(parse_http_date(text).unwrap(), time);
+        assert!(parse_http_date("yesterday").is_err());
+
+        // Files can carry a modification time from before 1970.
+        let early = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(
+            format_http_date(early).as_deref(),
+            Some("Wed, 31 Dec 1969 23:59:59 GMT")
+        );
+    }
 
     #[test]
     fn test_mime_types() {

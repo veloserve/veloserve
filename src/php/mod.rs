@@ -459,7 +459,7 @@ impl PhpPool {
         request.body = body.to_vec();
         request.timeout_secs = u32::try_from(self.config.max_execution_time).unwrap_or(u32::MAX);
 
-        let payload = bincode::serialize(&request)
+        let payload = postcard::to_stdvec(&request)
             .map_err(|e| anyhow!("Failed to encode vephp request: {}", e))?;
         let socket_path = &self.config.socket_path;
 
@@ -484,8 +484,12 @@ impl PhpPool {
             .await
             .map_err(|_| anyhow!("vephp did not respond within {}s", limit.as_secs()))??;
 
-        let response: VephpResponse = bincode::deserialize(&frame)
-            .map_err(|e| anyhow!("Failed to decode vephp response: {}", e))?;
+        let response: VephpResponse = postcard::from_bytes(&frame).map_err(|e| {
+            anyhow!(
+                "Failed to decode vephp response, is vephp from the same release? {}",
+                e
+            )
+        })?;
 
         if !response.stderr.trim().is_empty() && response.success {
             warn!("PHP stderr (vephp): {}", response.stderr.trim());

@@ -1,12 +1,13 @@
 //! Communication Protocol
 //!
 //! Defines the protocol between VeloServe and veloserve-php workers.
-//! Uses bincode for efficient binary serialization.
+//! Messages are encoded with postcard, so VeloServe and vephp have to come from
+//! the same release.
 //!
 //! # Wire format
 //!
 //! Every message in both directions is a frame: a 4-byte big-endian length
-//! followed by exactly that many bytes of bincode payload. Framing is what
+//! followed by exactly that many bytes of postcard payload. Framing is what
 //! makes a message boundary knowable — without it a reader cannot tell a
 //! complete message from a short read, and anything larger than the read
 //! buffer is silently truncated into a deserialization error.
@@ -316,7 +317,7 @@ mod tests {
     fn round_trips_a_request_larger_than_the_old_64_kib_buffer() {
         let mut request = PhpRequest::execute(PathBuf::from("/var/www/index.php"));
         request.body = vec![b'x'; 200_000];
-        let encoded = bincode::serialize(&request).expect("serialize");
+        let encoded = postcard::to_stdvec(&request).expect("serialize");
         assert!(encoded.len() > 65536);
 
         let mut buffer = Vec::new();
@@ -325,7 +326,7 @@ mod tests {
         let read = read_frame(&mut buffer.as_slice())
             .expect("read")
             .expect("frame present");
-        let decoded: PhpRequest = bincode::deserialize(&read).expect("deserialize");
+        let decoded: PhpRequest = postcard::from_bytes(&read).expect("deserialize");
         assert_eq!(decoded.body.len(), 200_000);
     }
 

@@ -174,7 +174,7 @@ fn handle_connection(
         None => return Ok(()),
     };
 
-    let request: PhpRequest = match bincode::deserialize(&frame) {
+    let request: PhpRequest = match postcard::from_bytes(&frame) {
         Ok(req) => req,
         Err(e) => {
             let response = PhpResponse::error(&format!("Invalid request: {}", e));
@@ -282,7 +282,7 @@ fn send_response(
     stream: &mut UnixStream,
     response: &PhpResponse,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let response_bytes = bincode::serialize(response)?;
+    let response_bytes = postcard::to_stdvec(response)?;
     protocol::write_frame(stream, &response_bytes)?;
     Ok(())
 }
