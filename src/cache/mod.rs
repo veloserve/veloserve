@@ -13,10 +13,10 @@ use redis::{Client, Commands, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -91,6 +91,34 @@ impl CacheEntry {
 
     fn is_stale(&self) -> bool {
         self.age_seconds() > self.stale_after.as_secs()
+    }
+
+    /// About how much memory the entry takes in L1 under `key`.
+    ///
+    /// Includes the copies of the key and tags in the LRU list and the tag
+    /// index, so that many small pages cannot outgrow the limit unnoticed.
+    fn memory_size(&self, key: &str) -> u64 {
+        /// Struct fields, allocations and hash table slots of one entry.
+        const ENTRY_OVERHEAD: usize = 512;
+        /// The same for one header or tag.
+        const ITEM_OVERHEAD: usize = 64;
+
+        let headers: usize = self
+            .headers
+            .iter()
+            .map(|(name, value)| name.len() + value.len() + ITEM_OVERHEAD)
+            .sum();
+        let tags: usize = self
+            .tags
+            .iter()
+            .map(|tag| 2 * tag.len() + key.len() + ITEM_OVERHEAD)
+            .sum();
+        (self.data.len()
+            + self.content_type.len()
+            + 2 * key.len()
+            + headers
+            + tags
+            + ENTRY_OVERHEAD) as u64
     }
 }
 
@@ -585,10 +613,17 @@ where
 }
 
 /// Cache manager
+///
+/// Every key in `l1_cache` is also in `l1_lru`, and in `tag_index` under each
+/// of its tags. An entry missing from the LRU list could never be evicted, one
+/// missing from the tag index could not be purged by tag. To keep it that way,
+/// all changes to the three happen while holding the `l1_lru` lock, which is
+/// taken first: never lock it while holding a reference into either map.
 pub struct CacheManager {
     l1_cache: DashMap<String, CacheEntry>,
+    /// Unbounded, because `max_memory` is what limits L1.
     l1_lru: Mutex<LruCache<String, ()>>,
-    tag_index: DashMap<String, Vec<String>>,
+    tag_index: DashMap<String, HashSet<String>>,
     config: CacheConfig,
     stats: CacheStats,
     max_memory: u64,
@@ -644,7 +679,6 @@ impl CacheManager {
         l2_cache: Option<Arc<dyn PersistentCacheLayer>>,
     ) -> Self {
         let max_memory = parse_size(&config.memory_limit);
-        let max_entries = NonZeroUsize::new(10_000).expect("non-zero LRU size");
 
         info!(
             "Initializing cache: l1_enabled={}, l2_enabled={}, storage={:?}, max_memory={}",
@@ -656,7 +690,7 @@ impl CacheManager {
 
         Self {
             l1_cache: DashMap::new(),
-            l1_lru: Mutex::new(LruCache::new(max_entries)),
+            l1_lru: Mutex::new(LruCache::unbounded()),
             tag_index: DashMap::new(),
             config: config.clone(),
             stats: CacheStats::default(),
@@ -683,25 +717,24 @@ impl CacheManager {
             if let Some(entry) = self.l1_cache.get(&key) {
                 if entry.is_expired() {
                     drop(entry);
-                    self.remove_l1(&key).await;
+                    self.remove_l1(&key);
                     self.stats.l1.misses.fetch_add(1, Ordering::Relaxed);
                 } else if entry.is_stale() {
                     drop(entry);
-                    self.remove_l1(&key).await;
+                    self.remove_l1(&key);
                     self.stats.l1.stale.fetch_add(1, Ordering::Relaxed);
                     self.stats.l1.misses.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    {
-                        let mut lru = self.l1_lru.lock();
-                        lru.get(&key);
-                    }
-                    self.stats.l1.hits.fetch_add(1, Ordering::Relaxed);
-                    debug!("L1 cache hit: {}", key);
-                    return Some(CachedResponse {
+                    let hit = CachedResponse {
                         data: entry.data.clone(),
                         content_type: entry.content_type.clone(),
                         headers: entry.headers.clone(),
-                    });
+                    };
+                    drop(entry);
+                    self.l1_lru.lock().promote(&key);
+                    self.stats.l1.hits.fetch_add(1, Ordering::Relaxed);
+                    debug!("L1 cache hit: {}", key);
+                    return Some(hit);
                 }
             } else {
                 self.stats.l1.misses.fetch_add(1, Ordering::Relaxed);
@@ -734,7 +767,7 @@ impl CacheManager {
                     debug!("L2 cache hit: {}", key);
 
                     if self.config.l1_enabled {
-                        self.write_l1(&key, entry.clone()).await;
+                        self.write_l1(&key, entry.clone());
                     }
 
                     return Some(CachedResponse {
@@ -823,7 +856,7 @@ impl CacheManager {
             data,
             content_type.to_string(),
             headers,
-            tags.clone(),
+            tags,
             lifetime.ttl,
             lifetime.stale_after,
         );
@@ -835,7 +868,7 @@ impl CacheManager {
         let entry_stale_after = entry.stale_after;
 
         if self.config.l1_enabled {
-            self.write_l1(&key, entry.clone()).await;
+            self.write_l1(&key, entry.clone());
         }
 
         if let Some(l2) = &self.l2_cache {
@@ -857,7 +890,6 @@ impl CacheManager {
             }
         }
 
-        self.index_tags(&key, &tags);
         debug!(
             "Cache set: {} ({} bytes, ttl={:?}, stale_after={:?})",
             key, entry_len, entry_ttl, entry_stale_after
@@ -873,7 +905,7 @@ impl CacheManager {
     pub async fn remove_with_count(&self, key: &str) -> usize {
         let key = normalize_cache_key(key);
         let mut affected = 0usize;
-        if self.remove_l1(&key).await {
+        if self.remove_l1(&key) {
             affected += 1;
         }
 
@@ -922,7 +954,7 @@ impl CacheManager {
 
         if let Some((_, keys)) = self.tag_index.remove(tag) {
             for key in keys {
-                if self.remove_l1(&key).await {
+                if self.remove_l1(&key) {
                     affected += 1;
                 }
             }
@@ -967,7 +999,7 @@ impl CacheManager {
             .collect();
 
         for key in keys {
-            if self.remove_l1(&key).await {
+            if self.remove_l1(&key) {
                 affected += 1;
             }
         }
@@ -1001,17 +1033,11 @@ impl CacheManager {
     pub async fn purge_all(&self) {
         info!("Purging all cache entries");
 
-        self.l1_cache.retain(|_, entry| {
-            self.stats
-                .size_bytes
-                .fetch_sub(entry.data.len() as u64, Ordering::Relaxed);
-            false
-        });
-        self.tag_index.clear();
-
         {
             let mut lru = self.l1_lru.lock();
-            lru.clear();
+            while let Some((key, ())) = lru.pop_lru() {
+                self.forget_l1(&key);
+            }
         }
 
         self.stats.l1.evictions.fetch_add(1, Ordering::Relaxed);
@@ -1091,91 +1117,83 @@ impl CacheManager {
         }
     }
 
-    async fn remove_l1(&self, key: &str) -> bool {
-        let mut removed = false;
-        if let Some((_, entry)) = self.l1_cache.remove(key) {
-            removed = true;
-            self.stats
-                .size_bytes
-                .fetch_sub(entry.data.len() as u64, Ordering::Relaxed);
-
-            for tag in &entry.tags {
-                if let Some(mut keys) = self.tag_index.get_mut(tag) {
-                    keys.retain(|current| current != key);
-                }
-            }
-        }
-
-        {
-            let mut lru = self.l1_lru.lock();
-            lru.pop(key);
-        }
-
-        removed
+    fn remove_l1(&self, key: &str) -> bool {
+        let mut lru = self.l1_lru.lock();
+        lru.pop(key);
+        self.forget_l1(key)
     }
 
-    async fn write_l1(&self, key: &str, entry: CacheEntry) {
-        let entry_size = entry.data.len() as u64;
-        // Count an entry before it is visible and only subtract entries that
-        // were actually taken out of the map. Concurrent writes and purges of
-        // the same key can then never subtract more than was added.
+    /// Take an entry out of the map and the tag index. The caller holds the
+    /// `l1_lru` lock and has removed, or is about to replace, the key there.
+    fn forget_l1(&self, key: &str) -> bool {
+        let Some((_, entry)) = self.l1_cache.remove(key) else {
+            return false;
+        };
+
+        self.stats
+            .size_bytes
+            .fetch_sub(entry.memory_size(key), Ordering::Relaxed);
+
+        for tag in &entry.tags {
+            if let Some(mut keys) = self.tag_index.get_mut(tag) {
+                keys.remove(key);
+            }
+            self.tag_index.remove_if(tag, |_, keys| keys.is_empty());
+        }
+
+        true
+    }
+
+    fn write_l1(&self, key: &str, entry: CacheEntry) {
+        let entry_size = entry.memory_size(key);
+        let mut lru = self.l1_lru.lock();
+
+        self.forget_l1(key);
+
+        if entry_size > self.max_memory {
+            lru.pop(key);
+            return;
+        }
+
+        for tag in &entry.tags {
+            self.tag_index
+                .entry(tag.clone())
+                .or_default()
+                .insert(key.to_string());
+        }
+        self.l1_cache.insert(key.to_string(), entry);
+        lru.put(key.to_string(), ());
+        self.stats.l1.writes.fetch_add(1, Ordering::Relaxed);
+
         let used = self
             .stats
             .size_bytes
-            .fetch_add(entry_size, Ordering::Relaxed);
-        if used + entry_size > self.max_memory {
-            self.evict_lru(entry_size).await;
-        }
-
-        if let Some(previous) = self.l1_cache.insert(key.to_string(), entry) {
-            self.stats
-                .size_bytes
-                .fetch_sub(previous.data.len() as u64, Ordering::Relaxed);
-        }
-
-        {
-            let mut lru = self.l1_lru.lock();
-            lru.put(key.to_string(), ());
-        }
-
-        self.stats.l1.writes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn index_tags(&self, key: &str, tags: &[String]) {
-        for tag in tags {
-            self.tag_index
-                .entry(tag.clone())
-                .or_insert_with(Vec::new)
-                .push(key.to_string());
+            .fetch_add(entry_size, Ordering::Relaxed)
+            + entry_size;
+        if used > self.max_memory {
+            self.evict_l1(&mut lru);
         }
     }
 
-    /// Make room for an entry of `incoming` bytes, which is already counted.
-    async fn evict_lru(&self, incoming: u64) {
+    /// Drop the least recently used entries until L1 is at 80% of its limit,
+    /// always keeping the newest one.
+    fn evict_l1(&self, lru: &mut LruCache<String, ()>) {
+        let target = self.max_memory / 10 * 8;
         let mut evicted = 0;
-        let target = self.max_memory * 8 / 10 + incoming;
 
-        while self.stats.size_bytes.load(Ordering::Relaxed) > target {
-            let key_to_evict = {
-                let mut lru = self.l1_lru.lock();
-                lru.pop_lru().map(|(k, _)| k)
-            };
-
-            if let Some(key) = key_to_evict {
-                self.remove_l1(&key).await;
-                evicted += 1;
-            } else {
+        while lru.len() > 1 && self.stats.size_bytes.load(Ordering::Relaxed) > target {
+            let Some((key, ())) = lru.pop_lru() else {
                 break;
-            }
+            };
+            self.forget_l1(&key);
+            evicted += 1;
         }
 
-        if evicted > 0 {
-            debug!("Evicted {} L1 cache entries", evicted);
-            self.stats
-                .l1
-                .evictions
-                .fetch_add(evicted, Ordering::Relaxed);
-        }
+        debug!("Evicted {} L1 cache entries", evicted);
+        self.stats
+            .l1
+            .evictions
+            .fetch_add(evicted, Ordering::Relaxed);
     }
 }
 
@@ -2012,7 +2030,10 @@ mod tests {
                         match (task + round) % 8 {
                             0 => cache.remove("page").await,
                             1 => cache.purge_all().await,
-                            size => cache.set("page", vec![0; size * 100], "", vec![]).await,
+                            size => {
+                                let tags = vec![format!("tag:{size}")];
+                                cache.set("page", vec![0; size * 100], "", tags).await
+                            }
                         }
                         tokio::task::yield_now().await;
                     }
@@ -2023,8 +2044,111 @@ mod tests {
             task.await.expect("cache operation panicked");
         }
 
-        let stored: usize = cache.l1_cache.iter().map(|entry| entry.data.len()).sum();
-        let counted = cache.stats.size_bytes.load(Ordering::Relaxed);
-        assert_eq!(counted, stored as u64);
+        assert_l1_is_consistent(&cache);
+    }
+
+    fn memory_only(memory_limit: &str) -> CacheManager {
+        CacheManager::new(&CacheConfig {
+            l2_enabled: false,
+            memory_limit: memory_limit.to_string(),
+            ..CacheConfig::default()
+        })
+    }
+
+    /// Check what the comment on `CacheManager` promises.
+    fn assert_l1_is_consistent(cache: &CacheManager) {
+        let stored: u64 = cache
+            .l1_cache
+            .iter()
+            .map(|entry| entry.memory_size(entry.key()))
+            .sum();
+        assert_eq!(cache.stats.size_bytes.load(Ordering::Relaxed), stored);
+
+        let lru = cache.l1_lru.lock();
+        assert_eq!(lru.len(), cache.l1_cache.len());
+        let mut tagged = 0;
+        for entry in cache.l1_cache.iter() {
+            assert!(lru.contains(entry.key()));
+            for tag in &entry.tags {
+                assert!(cache.tag_index.get(tag).unwrap().contains(entry.key()));
+                tagged += 1;
+            }
+        }
+        let indexed: usize = cache.tag_index.iter().map(|keys| keys.len()).sum();
+        assert_eq!(indexed, tagged);
+        assert!(cache.tag_index.iter().all(|keys| !keys.is_empty()));
+    }
+
+    /// The LRU list held 10,000 keys, and forgot older ones without removing
+    /// their pages. Those could then never be evicted.
+    #[tokio::test]
+    async fn test_memory_limit_holds_past_ten_thousand_entries() {
+        let cache = memory_only("16M");
+        for page in 0..30_000 {
+            let tags = vec!["domain:a.test".to_string(), format!("path:{page}")];
+            cache
+                .set(&format!("page:{page}"), vec![0; 100], "text/html", tags)
+                .await;
+        }
+
+        assert!(cache.stats.size_bytes.load(Ordering::Relaxed) <= cache.max_memory);
+        assert!(
+            cache.l1_cache.len() > 10_000,
+            "the limit is bytes, not keys"
+        );
+        assert!(cache.get("page:0").await.is_none());
+        assert!(cache.get("page:29999").await.is_some());
+        assert_l1_is_consistent(&cache);
+
+        cache.purge_by_tag("domain:a.test").await;
+        assert!(cache.l1_cache.is_empty() && cache.tag_index.is_empty());
+        assert_l1_is_consistent(&cache);
+    }
+
+    #[tokio::test]
+    async fn test_recently_read_entries_survive_eviction() {
+        let cache = memory_only("1M");
+        cache.set("popular", vec![0; 1000], "", vec![]).await;
+        for page in 0..2_000 {
+            cache
+                .set(&page.to_string(), vec![0; 1000], "", vec![])
+                .await;
+            assert!(cache.get("popular").await.is_some(), "page {page}");
+        }
+        assert!(cache.get("0").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_an_entry_over_the_limit_is_not_kept_in_memory() {
+        let cache = memory_only("100K");
+        cache.set("small", vec![0; 10], "", vec![]).await;
+        cache.set("big", vec![0; 10], "", vec![]).await;
+        cache.set("big", vec![0; 200 * 1024], "", vec![]).await;
+
+        // Not the previous version either.
+        assert!(cache.get("big").await.is_none());
+        assert!(cache.get("small").await.is_some());
+        assert_l1_is_consistent(&cache);
+    }
+
+    /// Pages that came back from disk were not indexed, so a purge left them in
+    /// memory and visitors kept getting the old page.
+    #[tokio::test]
+    async fn test_purge_by_tag_reaches_pages_loaded_from_disk() {
+        let dir = tempdir().unwrap();
+        let config = CacheConfig {
+            l2_enabled: true,
+            disk_path: dir.path().to_string_lossy().to_string(),
+            ..CacheConfig::default()
+        };
+        CacheManager::new(&config)
+            .set("page", b"old".to_vec(), "", vec!["shop".to_string()])
+            .await;
+
+        let restarted = CacheManager::new(&config);
+        assert!(restarted.get("page").await.is_some());
+        restarted.purge_by_tag("shop").await;
+
+        assert!(restarted.get("page").await.is_none());
     }
 }
