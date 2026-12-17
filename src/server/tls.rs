@@ -3,10 +3,11 @@
 //! Loads certificates from config (global [ssl] + per-vhost ssl_certificate/ssl_certificate_key)
 //! and builds a rustls ServerConfig with SNI-based certificate resolution.
 
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, SupportedProtocolVersion};
@@ -126,9 +127,8 @@ fn load_certified_key(
     cert_path: &str,
     key_path: &str,
 ) -> Result<CertifiedKey, Box<dyn std::error::Error>> {
-    let cert_file = std::fs::File::open(cert_path)?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("Cannot read {}: {}", cert_path, e))?
         .filter_map(|c| c.ok())
         .collect();
 
@@ -136,10 +136,10 @@ fn load_certified_key(
         return Err(format!("No certificates found in {}", cert_path).into());
     }
 
-    let key_file = std::fs::File::open(key_path)?;
-    let mut key_reader = BufReader::new(key_file);
-    let private_key = rustls_pemfile::private_key(&mut key_reader)?
-        .ok_or_else(|| format!("No private key found in {}", key_path))?;
+    let private_key = PrivateKeyDer::from_pem_file(key_path).map_err(|e| match e {
+        pem::Error::NoItemsFound => format!("No private key found in {}", key_path),
+        e => format!("Cannot read {}: {}", key_path, e),
+    })?;
 
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&private_key)?;
 

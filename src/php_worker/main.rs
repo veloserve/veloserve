@@ -22,7 +22,6 @@ mod pool;
 use veloserve::vephp_protocol as protocol;
 mod sandbox;
 mod server;
-mod worker;
 
 use server::PhpWorkerServer;
 

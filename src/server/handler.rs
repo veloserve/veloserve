@@ -1106,15 +1106,9 @@ impl RequestHandler {
                 format!("wp-{:016x}", hasher.finish())
             })
             .unwrap_or_else(|| "local".to_string());
-        let registered_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| {
-                chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos()).map(
-                    |dt: chrono::DateTime<chrono::Utc>| dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-                )
-            })
-            .unwrap_or_else(|| "1970-01-01 00:00:00".to_string());
+        let registered_at = jiff::Timestamp::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string();
         self.json_response(serde_json::json!({
             "node_id": node_id,
             "registered_at": registered_at

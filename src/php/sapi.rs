@@ -40,8 +40,6 @@ use tracing::{debug, error, info, warn};
 #[cfg(feature = "php-embed")]
 use super::ffi::bindings as b;
 #[cfg(feature = "php-embed")]
-use chrono::Utc;
-#[cfg(feature = "php-embed")]
 use once_cell::sync::OnceCell;
 #[cfg(feature = "php-embed")]
 use parking_lot::Mutex as ParkingMutex;
@@ -261,7 +259,7 @@ unsafe extern "C" fn log_message_hook(message: *const c_char, _syslog_type_int: 
                 .open(log_path)
             {
                 // Format with timestamp similar to PHP's error_log format
-                let timestamp = Utc::now().format("[%d-%b-%Y %H:%M:%S UTC]");
+                let timestamp = jiff::Timestamp::now().strftime("[%d-%b-%Y %H:%M:%S UTC]");
                 let _ = writeln!(file, "{} {}", timestamp, msg);
             }
         }

@@ -12,6 +12,9 @@
 
 ### VeloServe server
 
+- **Restart `vephp` together with VeloServe when upgrading.** The messages between
+  them have a new encoding. Pages cached on disk or in Redis by an older release
+  are ignored and stored again.
 - **The page cache respects its memory limit.** Beyond 10,000 pages, older ones
   were never removed from memory. Headers, keys and tags now count towards
   `[cache] memory_limit` as well. Purging by tag also reaches pages that were

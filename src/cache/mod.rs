@@ -172,7 +172,12 @@ struct CacheStats {
     size_bytes: AtomicU64,
 }
 
-const REDIS_ENTRY_VERSION: u8 = 2;
+const REDIS_ENTRY_VERSION: u8 = 3;
+
+/// Start of every disk cache file. Files of older releases have a different
+/// encoding; without this they could be misread instead of ignored.
+const DISK_ENTRY_MAGIC: &[u8] = b"VSC2";
+
 const REDIS_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
 const REDIS_RETRY_ATTEMPTS: u32 = 2;
 const REDIS_TAG_INDEX_TTL_GRACE_SECS: u64 = 300;
@@ -214,7 +219,7 @@ struct PersistedEntry {
     created_at_epoch_secs: u64,
     ttl_seconds: u64,
     stale_after_seconds: u64,
-    /// Appended last on purpose: bincode is positional, so an entry written by
+    /// Appended last on purpose: postcard is positional, so an entry written by
     /// an older build runs out of bytes here and is rejected as a miss rather
     /// than being mis-parsed into a different field.
     headers: Vec<(String, String)>,
@@ -281,11 +286,11 @@ impl DiskCacheLayer {
 
     fn read_entry(&self, path: &Path) -> Option<PersistedEntry> {
         let bytes = fs::read(path).ok()?;
-        bincode::deserialize::<PersistedEntry>(&bytes).ok()
+        postcard::from_bytes(bytes.strip_prefix(DISK_ENTRY_MAGIC)?).ok()
     }
 
     fn write_entry(&self, path: &Path, entry: &PersistedEntry) -> std::io::Result<()> {
-        let bytes = bincode::serialize(entry)
+        let bytes = postcard::to_extend(entry, DISK_ENTRY_MAGIC.to_vec())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         fs::write(path, bytes)
     }
@@ -454,12 +459,12 @@ impl RedisCacheLayer {
             headers: entry.headers.clone(),
         };
 
-        bincode::serialize(&persisted)
+        postcard::to_stdvec(&persisted)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
     }
 
     fn deserialize_entry(raw: &[u8]) -> Option<CacheEntry> {
-        let persisted: RedisPersistedEntry = bincode::deserialize(raw).ok()?;
+        let persisted: RedisPersistedEntry = postcard::from_bytes(raw).ok()?;
         if persisted.version != REDIS_ENTRY_VERSION {
             return None;
         }
@@ -1585,6 +1590,31 @@ mod tests {
         assert_eq!(decoded.stale_after, entry.stale_after);
     }
 
+    #[test]
+    fn test_disk_files_of_other_releases_are_ignored() {
+        let dir = tempdir().unwrap();
+        let layer = DiskCacheLayer::new(dir.path()).unwrap();
+        let entry = CacheEntry::new(
+            b"page".to_vec(),
+            "text/html".to_string(),
+            vec![],
+            vec![],
+            Duration::from_secs(300),
+            Duration::from_secs(300),
+        );
+        layer.set("page", &entry).unwrap();
+        assert!(layer.get("page").is_some());
+
+        let path = layer.key_path("page");
+        let stored = fs::read(&path).unwrap();
+        fs::write(&path, &stored[DISK_ENTRY_MAGIC.len()..]).unwrap();
+        assert!(layer.get("page").is_none());
+
+        // And replaced as soon as the page is stored again.
+        layer.set("page", &entry).unwrap();
+        assert!(layer.get("page").is_some());
+    }
+
     #[tokio::test]
     async fn test_write_through_and_l1_hit() {
         let dir = tempdir().unwrap();
@@ -1678,7 +1708,7 @@ mod tests {
         assert_eq!(l1.headers, headers);
         assert_eq!(l1.content_type, "text/html");
 
-        // L2, through a bincode round-trip on disk.
+        // L2, through a postcard round-trip on disk.
         let reader = CacheManager::new(&config);
         let l2 = reader
             .get_with_metadata("page:example.com:/headers")
