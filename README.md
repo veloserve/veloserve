@@ -574,7 +574,7 @@ GET  /api/v1/cache/config
 GET  /api/v1/cache/stats
 POST /api/v1/cache/purge
 POST /api/v1/cache/purge?domain=example.com
-POST /api/v1/cache/purge?path=/shop
+POST "/api/v1/cache/purge?domain=example.com&path=/shop"
 POST /api/v1/cache/purge?tag=category_5
 POST /api/v1/cache/warm?url=/&url=/shop
 POST /api/v1/cache/warm
@@ -595,7 +595,11 @@ Page-cache responses include `X-Cache: HIT` or `X-Cache: MISS`. By default, only
 ### CLI Tool
 
 ```bash
-# Cache warming (purge and statistics: use the REST API)
+# Cache operations (need a token: --api-token or VELOSERVE_API_TOKEN)
+veloserve cache purge --all
+veloserve cache purge --domain=example.com
+veloserve cache purge --tag=product_123
+veloserve cache stats
 veloserve cache warm --url=https://example.com/ --url=https://example.com/shop
 veloserve cache warm --urls=warm-targets.txt --api=http://127.0.0.1:8080
 veloserve cache warm --deterministic --api=http://127.0.0.1:8080
@@ -701,7 +705,6 @@ sudo cp target/release/veloserve /usr/local/bin/
 - [ ] HTTP/3 (QUIC) support
 - [ ] Byte ranges and `sendfile()` for static files
 - [ ] Published benchmarks
-- [ ] Purge and statistics on the command line
 - [ ] Packages for Debian/Ubuntu and RHEL, and a Docker image
 
 ### Phase 4: Advanced Features

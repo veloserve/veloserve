@@ -6,10 +6,10 @@ use crate::local_client;
 use crate::pid_file;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use clap::Subcommand;
+use clap::{ArgGroup, Args, Subcommand};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -20,10 +20,23 @@ use nix::sys::signal::Signal;
 #[cfg(unix)]
 use nix::unistd::Pid;
 
+/// How to reach the control API of the running server
+#[derive(Args)]
+pub struct ApiArgs {
+    /// Server to contact: an http:// URL or unix:/path/to.sock
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    api: String,
+
+    /// Control API bearer token (defaults to $VELOSERVE_API_TOKEN)
+    #[arg(long)]
+    api_token: Option<String>,
+}
+
 /// Cache management subcommands
 #[derive(Subcommand)]
 pub enum CacheCommand {
     /// Purge cache entries
+    #[command(group(ArgGroup::new("target").required(true).args(["all", "domain", "tag"])))]
     Purge {
         /// Purge all cache entries
         #[arg(long)]
@@ -36,9 +49,15 @@ pub enum CacheCommand {
         /// Purge entries with a specific tag
         #[arg(long)]
         tag: Option<String>,
+
+        #[command(flatten)]
+        api: ApiArgs,
     },
     /// Show cache statistics
-    Stats,
+    Stats {
+        #[command(flatten)]
+        api: ApiArgs,
+    },
     /// Warm up cache
     Warm {
         /// URL list file
@@ -57,13 +76,8 @@ pub enum CacheCommand {
         #[arg(long)]
         deterministic: bool,
 
-        /// Server to contact: an http:// URL or unix:/path/to.sock
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
-        api: String,
-
-        /// Control API bearer token (defaults to $VELOSERVE_API_TOKEN)
-        #[arg(long)]
-        api_token: Option<String>,
+        #[command(flatten)]
+        api: ApiArgs,
     },
 }
 
@@ -102,31 +116,21 @@ pub enum ConfigCommand {
 /// Handle cache commands
 pub async fn handle_cache_command(cmd: CacheCommand) -> Result<()> {
     match cmd {
-        CacheCommand::Purge { all, domain, tag } => {
-            if all {
-                println!("Purging all cache entries...");
-                // In production, this would communicate with running server
-                send_management_command("cache.purge.all")?;
-                println!("Cache purged successfully.");
-            } else if let Some(domain) = domain {
-                println!("Purging cache for domain: {}", domain);
-                send_management_command(&format!("cache.purge.domain:{}", domain))?;
-                println!("Domain cache purged successfully.");
-            } else if let Some(tag) = tag {
-                println!("Purging cache entries with tag: {}", tag);
-                send_management_command(&format!("cache.purge.tag:{}", tag))?;
-                println!("Tagged entries purged successfully.");
-            } else {
-                println!("Please specify --all, --domain, or --tag");
-            }
+        CacheCommand::Purge {
+            all: _,
+            domain,
+            tag,
+            api,
+        } => {
+            let response = api
+                .call(Method::POST, &purge_path(domain, tag), None)
+                .await
+                .context("the cache was not purged")?;
+            println!("{}", response["message"].as_str().unwrap_or("Cache purged"));
         }
-        CacheCommand::Stats => {
-            println!("Cache Statistics:");
-            println!("-----------------");
-            // In production, fetch from running server
-            println!("Entries: N/A (server not running or not connected)");
-            println!("Memory: N/A");
-            println!("Hit Rate: N/A");
+        CacheCommand::Stats { api } => {
+            let stats = api.call(Method::GET, "/api/v1/cache/stats", None).await?;
+            print!("{}", format_cache_stats(&stats["cache"]));
         }
         CacheCommand::Warm {
             urls,
@@ -134,7 +138,6 @@ pub async fn handle_cache_command(cmd: CacheCommand) -> Result<()> {
             domain,
             deterministic,
             api,
-            api_token,
         } => {
             let mut targets = url;
             if let Some(file) = urls {
@@ -152,21 +155,15 @@ pub async fn handle_cache_command(cmd: CacheCommand) -> Result<()> {
             } else {
                 None
             };
-            let token = resolve_cli_api_token(api_token);
-            if token.is_none() {
-                println!(
-                    "No API token provided; pass --api-token or export {}.",
-                    crate::config::API_TOKEN_ENV_VAR
-                );
-            }
-            let response = trigger_cache_warm_api(
-                &api,
-                &targets,
-                domain.as_deref(),
-                strategy,
-                token.as_deref(),
-            )
-            .await?;
+            let payload = json!({
+                "urls": targets,
+                "domain": domain,
+                "trigger": "manual",
+                "strategy": strategy
+            });
+            let response = api
+                .call(Method::POST, "/api/v1/cache/warm", Some(payload))
+                .await?;
             println!("Warm request accepted:");
             println!("{}", serde_json::to_string_pretty(&response)?);
         }
@@ -443,14 +440,6 @@ pub fn show_status(pid_file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Send a management command to the running server
-fn send_management_command(cmd: &str) -> Result<()> {
-    // In production, this would use a Unix socket or HTTP API
-    // For now, just log
-    tracing::debug!("Management command: {}", cmd);
-    Ok(())
-}
-
 fn running_pid(pid_file: &Path) -> Result<Option<i32>> {
     pid_file::running_pid(pid_file).with_context(|| format!("cannot use {}", pid_file.display()))
 }
@@ -486,44 +475,102 @@ fn resolve_cli_api_token(flag: Option<String>) -> Option<String> {
         .filter(|token| !token.is_empty())
 }
 
-async fn trigger_cache_warm_api(
-    api_base: &str,
-    urls: &[String],
-    domain: Option<&str>,
-    strategy: Option<&str>,
-    api_token: Option<&str>,
-) -> Result<serde_json::Value> {
-    let payload = json!({
-        "urls": urls,
-        "domain": domain,
-        "trigger": "manual",
-        "strategy": strategy
-    });
+impl ApiArgs {
+    /// Send a request to the control API and return its JSON answer.
+    async fn call(self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        let mut builder = Request::builder().method(method).uri(path);
+        match resolve_cli_api_token(self.api_token) {
+            Some(token) => {
+                builder = builder.header("Authorization", format!("Bearer {}", token));
+            }
+            None => eprintln!(
+                "No API token provided; pass --api-token or export {}.",
+                crate::config::API_TOKEN_ENV_VAR
+            ),
+        }
+        if body.is_some() {
+            builder = builder.header("Content-Type", "application/json");
+        }
+        if self.api.starts_with("unix:") {
+            builder = builder.header("Host", "localhost");
+        }
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let request = builder.body(Full::new(Bytes::from(body)))?;
 
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v1/cache/warm")
-        .header("Content-Type", "application/json");
-    if let Some(token) = api_token {
-        builder = builder.header("Authorization", format!("Bearer {}", token));
+        let response = if self.api.starts_with("unix:") {
+            let addr = self.api.parse().map_err(|e: String| anyhow!(e))?;
+            local_client::send(&addr, request).await
+        } else {
+            local_client::send_tcp(self.api.trim_end_matches('/'), request).await
+        }
+        .with_context(|| format!("cannot reach VeloServe at {} (see --api)", self.api))?;
+
+        let status = response.status();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&bytes);
+            return Err(anyhow!("API request failed ({}): {}", status, text));
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
-    if api_base.starts_with("unix:") {
-        builder = builder.header("Host", "localhost");
-    }
-    let request = builder.body(Full::new(Bytes::from(payload.to_string())))?;
-    let response = if api_base.starts_with("unix:") {
-        let addr = api_base.parse().map_err(|e: String| anyhow!(e))?;
-        local_client::send(&addr, request).await?
-    } else {
-        local_client::send_tcp(api_base.trim_end_matches('/'), request).await?
+}
+
+/// API path that purges a domain, a tag, or everything when neither is given.
+fn purge_path(domain: Option<String>, tag: Option<String>) -> String {
+    let query = match (domain, tag) {
+        (Some(domain), _) => format!("?domain={}", percent_encode(&domain)),
+        (None, Some(tag)) => format!("?tag={}", percent_encode(&tag)),
+        (None, None) => String::new(),
     };
-    let status = response.status();
-    let bytes = response.into_body().collect().await?.to_bytes();
-    if !status.is_success() {
-        let text = String::from_utf8_lossy(&bytes);
-        return Err(anyhow!("warm API request failed ({}): {}", status, text));
-    }
+    format!("/api/v1/cache/purge{}", query)
+}
 
-    let parsed = serde_json::from_slice(&bytes)?;
-    Ok(parsed)
+fn percent_encode(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// Render the `cache` part of `/api/v1/cache/stats` for people.
+fn format_cache_stats(stats: &Value) -> String {
+    let megabytes = |value: &Value| value.as_u64().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    let layer = |stats: &Value| match stats["enabled"].as_bool() {
+        Some(true) => format!("{} hits, {} misses", stats["hits"], stats["misses"]),
+        _ => "off".to_string(),
+    };
+    let enabled = stats["enabled"].as_bool().unwrap_or(false);
+
+    format!(
+        "Cache Statistics\n\
+         ================\n\
+         Cache:        {}\n\
+         Entries:      {} in memory\n\
+         Memory:       {:.1} of {:.1} MB\n\
+         Memory layer: {}\n\
+         Disk/Redis:   {}\n\
+         Hit rate:     {:.1}%\n",
+        if enabled { "on" } else { "off" },
+        stats["entries"],
+        megabytes(&stats["size_bytes"]),
+        megabytes(&stats["max_memory"]),
+        layer(&stats["l1"]),
+        layer(&stats["l2"]),
+        stats["hit_rate"].as_f64().unwrap_or(0.0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_values_cannot_change_the_request() {
+        assert_eq!(purge_path(None, None), "/api/v1/cache/purge");
+        assert_eq!(
+            purge_path(Some("example.com".to_string()), None),
+            "/api/v1/cache/purge?domain=example%2Ecom"
+        );
+        assert_eq!(
+            purge_path(None, Some("a&key=b c".to_string())),
+            "/api/v1/cache/purge?tag=a%26key%3Db%20c"
+        );
+    }
 }
