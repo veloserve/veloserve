@@ -69,6 +69,6 @@ This gives you a working server with PHP on port 8080, serving files from `/var/
 
 - **[Installation](installation.md)** — all installation methods (binary, source, Docker)
 - **[CGI Mode](../standalone/cgi-mode.md)** — simple and portable PHP execution
-- **[SAPI Mode](../standalone/sapi-mode.md)** — maximum performance with embedded PHP
+- **[SAPI Mode](../standalone/sapi-mode.md)** — PHP inside the server process
 - **[cPanel Integration](../cpanel/overview.md)** — replace Apache on cPanel servers
 - **[Configuration Reference](../configuration/reference.md)** — every config option explained

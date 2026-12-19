@@ -1,13 +1,13 @@
 # Performance Tuning
 
-This guide covers optimizing VeloServe for maximum throughput and minimum latency.
+Settings that affect how fast VeloServe answers. Measure your own site before and
+after a change: the result depends mostly on the application.
 
 ## Quick Wins
 
-1. **Enable OPcache** — immediate 2-5x PHP improvement
-2. **Use SAPI mode** — 10-100x faster than CGI
-3. **Enable the built-in cache** — eliminates PHP for repeated requests
-4. **Match workers to CPU cores** — optimal thread utilization
+1. **Enable the built-in cache** — repeated requests do not start PHP at all
+2. **Set enough PHP workers** — requests wait when all are busy
+3. **Try SAPI mode** — no new PHP process per request, but only one PHP request at a time
 
 ## Server Tuning
 
@@ -30,17 +30,16 @@ request_timeout = 60       # Prevent slow clients from blocking
 
 ```toml
 [php]
-workers = 16              # Match to CPU cores
+workers = 16              # PHP requests handled at the same time
 memory_limit = "256M"
 max_execution_time = 30
 ```
 
-### SAPI Mode (Maximum Performance)
+### SAPI Mode
 
 ```toml
 [php]
 mode = "embed"
-workers = 16              # Concurrent PHP threads
 embed_stack_limit = "512M"
 ini_settings = [
     "opcache.enable=1",
@@ -55,6 +54,9 @@ ini_settings = [
 ]
 ```
 
+OPcache keeps compiled scripts in the memory of the PHP process. In CGI mode that
+process ends with each request, so OPcache has little effect there.
+
 ## Cache Tuning
 
 ```toml
@@ -63,8 +65,6 @@ enable = true
 storage = "memory"
 memory_limit = "1G"      # Larger = more pages cached
 default_ttl = 3600
-cache_static = true
-static_ttl = 86400       # 24 hours for static assets
 ```
 
 ### Cache Hit Rate
@@ -134,15 +134,4 @@ wrk -t4 -c100 -d30s http://localhost:8080/index.php
 hey -n 10000 -c 100 http://localhost:8080/
 ```
 
-## Comparison Benchmarks
-
-| Setup | Req/sec | Latency (p50) | Latency (p99) |
-|-------|---------|---------------|----------------|
-| VeloServe SAPI + cache | ~50,000 | <1ms | ~5ms |
-| VeloServe SAPI no cache | ~10,000 | ~1ms | ~10ms |
-| VeloServe CGI + cache | ~20,000 | <1ms | ~5ms |
-| VeloServe CGI no cache | ~500 | ~50ms | ~200ms |
-| Nginx + PHP-FPM | ~2,000 | ~10ms | ~50ms |
-| Apache + mod_php | ~1,500 | ~15ms | ~75ms |
-
-Results measured on a 4-core server with a simple WordPress page.
+VeloServe has no published benchmarks yet.

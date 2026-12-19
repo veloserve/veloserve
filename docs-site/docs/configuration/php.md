@@ -16,7 +16,6 @@ max_execution_time = 30
 embed_stack_limit = "512M"
 error_log = "/var/log/veloserve/php_errors.log"
 display_errors = false
-extensions = [".php", ".phtml"]
 ini_settings = [
     "opcache.enable=1",
     "opcache.memory_consumption=128",
@@ -30,17 +29,18 @@ ini_settings = [
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `enable` | bool | `true` | Enable PHP processing |
-| `mode` | string | `"cgi"` | `"cgi"` or `"embed"` |
+| `mode` | string | `"cgi"` | `"cgi"`, `"socket"` (the `vephp` worker) or `"embed"` |
 | `version` | string | `"8.3"` | PHP version (for display) |
 | `binary_path` | string | auto-detected | Path to `php-cgi` binary |
-| `workers` | int | `4` | Max concurrent PHP processes/threads |
+| `workers` | int | `4` | PHP requests handled at the same time; not used with `"embed"`, which handles one at a time |
 | `memory_limit` | string | `"256M"` | PHP memory limit per request |
 | `max_execution_time` | int | `30` | Script timeout in seconds |
 | `embed_stack_limit` | string | `"512M"` | Stack size for SAPI threads |
 | `error_log` | string | none | Path to PHP error log |
 | `display_errors` | bool | `false` | Show errors in browser |
-| `extensions` | array | `[".php", ".phtml"]` | File extensions treated as PHP |
 | `ini_settings` | array | `[]` | Custom php.ini directives |
+
+Files ending in `.php` and `.phtml` are run as PHP.
 
 ## CGI Mode
 
@@ -67,7 +67,6 @@ binary_path = "/opt/cpanel/ea-php83/root/usr/bin/php-cgi"
 [php]
 enable = true
 mode = "embed"
-workers = 16
 embed_stack_limit = "512M"
 ```
 

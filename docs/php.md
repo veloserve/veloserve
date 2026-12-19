@@ -1,16 +1,15 @@
 # PHP Integration
 
-VeloServe supports two PHP execution modes.
+VeloServe has two main PHP execution modes. A third, `mode = "socket"`, uses the
+`vephp` worker.
 
 ## PHP Modes Comparison
 
 | Feature | CGI Mode | SAPI Mode |
 |---------|----------|-----------|
-| **Performance** | ~500 req/s | ~10,000 req/s |
-| **Latency** | ~50ms | ~1ms |
+| **PHP requests at the same time** | `workers` | 1 |
 | **Setup** | Easy | Requires libphp-embed |
 | **Process model** | Fork per request | In-process |
-| **Memory** | Low (on-demand) | Medium (persistent) |
 | **PHP extensions** | All supported | All supported |
 | **Build command** | `cargo build` | `cargo build --features php-embed` |
 
@@ -57,9 +56,10 @@ VeloServe maintains a pool of PHP worker slots. Each request:
 4. Reads response from stdout
 5. Releases slot
 
-## SAPI Mode (Maximum Performance)
+## SAPI Mode
 
-PHP runs embedded inside VeloServe via FFI.
+PHP runs embedded inside VeloServe via FFI, on a single thread: a slow script makes
+other PHP requests wait.
 
 ### Requirements
 
@@ -83,12 +83,12 @@ cargo build --release --features php-embed
 
 ### Configuration
 
-Same as CGI mode - VeloServe auto-detects SAPI when compiled with the feature.
+Set `mode = "embed"`. Without it, this build uses `php-cgi` as well.
 
 ```toml
 [php]
 enable = true
-workers = 4  # Concurrent PHP executions
+mode = "embed"
 memory_limit = "256M"
 ```
 
@@ -97,7 +97,7 @@ memory_limit = "256M"
 ```
 Request → VeloServe → FFI call to libphp → Execute → Response
                 ↑
-           Zero-copy, in-process
+           in-process
 ```
 
 PHP is initialized once at startup. Each request:
@@ -329,15 +329,13 @@ PHP is executing but output is empty.
 
 ## Performance Tips
 
-1. **Use OPcache** - 2-5x faster
-2. **Increase workers** for high traffic
-3. **Use SAPI mode** for best performance
-4. **Enable output buffering**
-5. **Disable unused extensions**
+1. **Enable the page cache**, so that repeated requests do not start PHP
+2. **Increase workers** for high traffic (CGI and socket mode)
+3. **Disable unused extensions**
 
 ```toml
 [php]
-workers = 16  # Match CPU cores for SAPI mode
+workers = 16
 ini_settings = [
     "opcache.enable=1",
     "output_buffering=4096",

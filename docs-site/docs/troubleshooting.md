@@ -183,7 +183,7 @@ tail -20 /var/log/veloserve/hooks.log
    workers = 16
    ```
 
-3. Consider SAPI mode for 10-100x improvement
+3. Enable the cache, so that repeated requests do not start PHP
 
 ### High memory usage
 
@@ -199,9 +199,6 @@ systemctl status veloserve
 
 # Live logs
 journalctl -u veloserve -f
-
-# Error log
-tail -f /var/log/veloserve/error.log
 
 # PHP error log
 tail -f /var/log/veloserve/php_errors.log
