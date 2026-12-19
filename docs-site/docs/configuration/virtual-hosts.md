@@ -25,11 +25,9 @@ root = "/var/www/default"
 ```toml
 [[virtualhost]]
 domain = "example.com"
-aliases = ["www.example.com", "example.org"]
 root = "/var/www/example.com"
 index = ["index.php", "index.html", "index.htm"]
 platform = "wordpress"
-php_enable = true
 ssl_certificate = "/path/to/cert.pem"
 ssl_certificate_key = "/path/to/key.pem"
 
@@ -43,15 +41,12 @@ exclude = ["/wp-admin/*", "/wp-login.php", "/cart/*"]
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `domain` | string | required | Primary domain name (`*` for catch-all) |
-| `aliases` | array | `[]` | Additional domain names |
+| `domain` | string | required | Domain name (`*` for catch-all) |
 | `root` | string | required | Document root path |
 | `index` | array | `["index.php", "index.html"]` | Index file names in priority order |
-| `platform` | string | `"generic"` | CMS optimization: `wordpress`, `magento2`, `laravel`, `generic` |
-| `php_enable` | bool | global setting | Override global PHP enable/disable |
+| `platform` | string | none | `wordpress` or `magento2`: which usual pages `veloserve cache warm --deterministic` visits |
 | `ssl_certificate` | string | none | Path to SSL certificate for this domain |
 | `ssl_certificate_key` | string | none | Path to SSL private key for this domain |
-| `access_log` | string | none | Per-vhost access log path |
 
 ## Per-Vhost Cache
 
@@ -60,8 +55,24 @@ exclude = ["/wp-admin/*", "/wp-login.php", "/cart/*"]
 enable = true
 ttl = 3600
 exclude = ["/wp-admin/*", "/wp-login.php"]
-vary_cookies = ["wordpress_logged_in_*"]
-vary_headers = ["Accept-Encoding"]
+vary = ["Accept-Encoding"]
+```
+
+Requests with a login, session or WooCommerce cookie are never cached. `vary`
+keeps a separate copy for each value of the request headers it names.
+
+## Several Names for One Site
+
+Each name needs its own entry. They can share a document root:
+
+```toml
+[[virtualhost]]
+domain = "example.com"
+root = "/var/www/example.com"
+
+[[virtualhost]]
+domain = "www.example.com"
+root = "/var/www/example.com"
 ```
 
 ## Multiple Virtual Hosts
@@ -83,14 +94,3 @@ root = "/var/www/default"
 ```
 
 VeloServe matches requests in the order virtual hosts are defined. The first match wins. Place the catch-all (`*`) last.
-
-## Platform Optimizations
-
-Setting `platform` enables CMS-specific behaviors:
-
-| Platform | Optimizations |
-|----------|--------------|
-| `wordpress` | Smart cache rules, logged-in user detection, WooCommerce exclusions |
-| `magento2` | ESI support, cache tags, customer session handling |
-| `laravel` | Artisan-friendly routing, session handling |
-| `generic` | No CMS-specific behavior |

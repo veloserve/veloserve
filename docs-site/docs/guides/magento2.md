@@ -70,12 +70,13 @@ exclude = [
 
 ## Magento-Specific Settings
 
-Setting `platform = "magento2"` enables:
+Magento can purge pages by tag through the
+[cache invalidation API](magento-cache-invalidation.md). Requests with a session
+cookie are never cached. ESI (Edge Side Includes) is not supported.
 
-- ESI (Edge Side Includes) support for block-level caching
-- Cache tag awareness via `X-Magento-Tags` header
-- Customer session cookie handling (`PHPSESSID`, `private_content_version`, `X-Magento-Vary`)
-- Admin area exclusions
+Exclude the admin area and checkout from the cache as in the example above.
+`platform = "magento2"` only tells `veloserve cache warm --deterministic` which
+usual pages to visit.
 
 ## Production Deployment
 
@@ -98,7 +99,7 @@ find var generated vendor pub/static pub/media app/etc -type d -exec chmod 755 {
 
 ## Performance Tips
 
-1. **Use SAPI mode** for maximum performance
+1. **Set enough PHP `workers`** for the uncached pages
 2. **Set `opcache.validate_timestamps=0`** — Magento's deployment model makes this safe
 3. **Increase `realpath_cache_size`** — Magento has deep directory structures
 4. **Use Redis** for Magento's session and cache backends

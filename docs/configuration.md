@@ -54,15 +54,6 @@ request_timeout = 60
 # A request whose body exceeds this is answered with 413 Payload Too Large.
 max_body_size = "100M"
 
-# Server header (set to empty string to hide)
-server_header = "VeloServe"
-
-# Access log path (optional)
-# access_log = "/var/log/veloserve/access.log"
-
-# Error log path (optional)
-# error_log = "/var/log/veloserve/error.log"
-
 # -----------------------------------------------------------------------------
 # Control API Settings
 # -----------------------------------------------------------------------------
@@ -102,7 +93,8 @@ server_header = "VeloServe"
 # Enable PHP processing
 enable = true
 
-# PHP execution mode: "cgi" or "embed"
+# PHP execution mode: "cgi", "socket" or "embed"
+# "socket" - Uses the vephp worker on socket_path
 # "cgi" - Uses php-cgi binary (default, works everywhere)
 # "embed" - Uses embedded PHP SAPI (requires --features php-embed)
 mode = "cgi"
@@ -115,7 +107,7 @@ version = "8.3"
 # SAPI mode: uses embedded libphp (when compiled with --features php-embed)
 binary_path = "/usr/bin/php-cgi"
 
-# Number of PHP worker processes
+# PHP requests handled at the same time ("embed" handles one at a time)
 workers = 4
 
 # PHP memory limit per request
@@ -148,9 +140,6 @@ ini_settings = [
     "upload_max_filesize=64M",
     "post_max_size=64M"
 ]
-
-# File extensions treated as PHP
-extensions = [".php", ".phtml"]
 
 # -----------------------------------------------------------------------------
 # Cache Settings
@@ -199,27 +188,12 @@ warm_retry_backoff_ms = 250
 warm_dedupe_window_secs = 120
 warm_batch_size = 64
 
-# Cache static assets
-cache_static = true
-
-# Static asset TTL
-static_ttl = 86400
-
-# Cache control header for browsers
-# browser_cache_ttl = 3600
-
-# Gzip cached responses
-# compress = true
-
 # -----------------------------------------------------------------------------
 # Virtual Host Configuration
 # -----------------------------------------------------------------------------
 [[virtualhost]]
-# Domain name (* for catch-all)
+# Domain name (* for catch-all). One entry per name: www.example.com needs its own.
 domain = "*"
-
-# Aliases (additional domains)
-# aliases = ["www.example.com", "example.org"]
 
 # Document root (required)
 root = "/var/www/html"
@@ -227,11 +201,8 @@ root = "/var/www/html"
 # Index files (in order of priority)
 index = ["index.php", "index.html", "index.htm"]
 
-# Platform optimization: "wordpress", "magento2", "laravel", "generic"
-# platform = "generic"
-
-# PHP enabled for this vhost (overrides global)
-# php_enable = true
+# "wordpress" or "magento2": which usual pages cache warming visits
+# platform = "wordpress"
 
 # Custom error pages, keyed by status code (4xx and 5xx only). Each value is a
 # path under this virtual host's document root. Only errors VeloServe generates
@@ -240,14 +211,6 @@ index = ["index.php", "index.html", "index.htm"]
 # is missing, is not a regular file or is larger than 1 MiB falls back to the
 # built-in body.
 # error_pages = { 404 = "/404.html", 500 = "/500.html" }
-
-# Access log for this vhost
-# access_log = "/var/log/veloserve/example.com.access.log"
-
-# Rewrite rules (Nginx-style)
-# rewrites = [
-#     { pattern = "^/old/(.*)$", replacement = "/new/$1", flags = "redirect" }
-# ]
 
 # Per-vhost cache settings
 [virtualhost.cache]
@@ -269,115 +232,11 @@ exclude = [
 # "gzip, deflate" and "deflate,gzip" share one entry. A request that omits a
 # listed header is its own variant.
 # vary = ["Accept-Encoding", "Accept-Language"]
-
-# -----------------------------------------------------------------------------
-# WordPress Optimization (when platform = "wordpress")
-# -----------------------------------------------------------------------------
-[wordpress]
-# Enable WordPress-specific optimizations
-enable = true
-
-# Cache TTL for pages
-cache_ttl = 3600
-
-# Separate cache for mobile devices
-cache_mobile_separate = false
-
-# Cache logged-in users (not recommended)
-cache_logged_in = false
-
-# Cookies that indicate logged-in state
-logged_in_cookies = ["wordpress_logged_in_*", "wp-postpass_*", "comment_author_*"]
-
-# URLs to never cache
-exclude_urls = [
-    "/wp-admin/*",
-    "/wp-login.php",
-    "/wp-cron.php",
-    "/xmlrpc.php",
-    "/wp-json/*",
-    "/cart/*",
-    "/checkout/*",
-    "/my-account/*"
-]
-
-# Query strings that bypass cache
-exclude_query_strings = ["add-to-cart", "removed_item", "wc-ajax"]
-
-# -----------------------------------------------------------------------------
-# Magento 2 Optimization (when platform = "magento2")
-# -----------------------------------------------------------------------------
-[magento2]
-# Enable Magento 2 optimizations
-enable = false
-
-# Full Page Cache TTL
-cache_ttl = 7200
-
-# Enable ESI support for hole punching
-esi_support = true
-
-# Customer session cookies
-customer_cookies = ["PHPSESSID", "private_content_version", "X-Magento-Vary"]
-
-# Cache tags header
-cache_tags_header = "X-Magento-Tags"
-
-# Exclude patterns
-exclude_urls = [
-    "/admin/*",
-    "/checkout/*",
-    "/customer/*",
-    "/catalog/product_compare/*"
-]
-
-# -----------------------------------------------------------------------------
-# Security Settings
-# -----------------------------------------------------------------------------
-[security]
-# Hide server version in headers
-hide_version = true
-
-# Security headers
-headers = [
-    { name = "X-Frame-Options", value = "SAMEORIGIN" },
-    { name = "X-Content-Type-Options", value = "nosniff" },
-    { name = "X-XSS-Protection", value = "1; mode=block" },
-    { name = "Referrer-Policy", value = "strict-origin-when-cross-origin" }
-]
-
-# Block common attack patterns
-block_patterns = [
-    "etc/passwd",
-    "wp-config.php.bak",
-    ".git/",
-    ".env"
-]
-
-# Rate limiting (requests per second per IP)
-# rate_limit = 100
-
-# -----------------------------------------------------------------------------
-# Logging Settings
-# -----------------------------------------------------------------------------
-[logging]
-# Log level: "trace", "debug", "info", "warn", "error"
-level = "info"
-
-# Log format: "combined", "common", "json"
-format = "combined"
-
-# Log to stdout (useful for containers)
-stdout = true
-
-# Log file path
-# file = "/var/log/veloserve/veloserve.log"
-
-# Rotate logs
-# rotate = true
-# rotate_size = "100M"
-# rotate_keep = 10
 ```
+
+Settings that VeloServe does not know are ignored without a message. The log goes to
+standard output; there are no settings for access logs, rewrite rules, response
+headers or rate limits.
 
 ## Minimal Configuration
 
@@ -401,7 +260,11 @@ listen = "0.0.0.0:80"
 
 [[virtualhost]]
 domain = "example.com"
-aliases = ["www.example.com"]
+root = "/var/www/example.com"
+platform = "wordpress"
+
+[[virtualhost]]
+domain = "www.example.com"
 root = "/var/www/example.com"
 platform = "wordpress"
 

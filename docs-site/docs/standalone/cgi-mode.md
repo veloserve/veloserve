@@ -18,18 +18,10 @@ VeloServe maintains a pool of PHP worker slots. For each PHP request:
 4. The response is read from stdout
 5. The slot is released back to the pool
 
-This is the same model used by traditional web servers, but VeloServe's Rust async runtime makes the I/O handling significantly more efficient.
+## When to Use It
 
-## Performance Characteristics
-
-| Metric | Value |
-|--------|-------|
-| Requests/sec | ~500 |
-| Latency | ~50ms |
-| Memory | Low (on-demand) |
-| CPU overhead | Medium (process spawn) |
-
-CGI mode is best suited for development, low-traffic sites, or environments where you cannot install `libphp-embed`.
+CGI mode is the default and works for most sites. Every uncached page starts a new
+PHP process, so enable the [cache](../configuration/cache.md) on busy sites.
 
 ## Prerequisites
 
@@ -199,6 +191,6 @@ PHP is executing but producing no output:
 
 ## Next Steps
 
-- **[SAPI Mode](sapi-mode.md)** — 10-100x faster with embedded PHP
+- **[SAPI Mode](sapi-mode.md)** — PHP inside the server process
 - **[PHP Configuration](../configuration/php.md)** — full PHP config reference
 - **[Performance Tuning](../guides/performance.md)** — optimize for production

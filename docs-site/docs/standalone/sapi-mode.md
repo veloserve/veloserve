@@ -1,13 +1,18 @@
 # SAPI Mode (Embedded PHP)
 
-SAPI mode delivers maximum performance by embedding PHP directly inside VeloServe via FFI (Foreign Function Interface). No process spawning, no IPC — PHP runs in-process.
+In SAPI mode PHP runs inside the VeloServe process, through FFI (Foreign Function
+Interface), instead of in a new `php-cgi` process for each request.
+
+!!! warning "One PHP request at a time"
+    All PHP code runs on a single thread. A slow script makes every other PHP
+    request wait. Cached pages and static files are not affected.
 
 ## How It Works
 
 ```
 HTTP Request → VeloServe → FFI call to libphp → Execute Script → HTTP Response
                   ↑
-             Zero-copy, in-process
+             in-process
 ```
 
 PHP is initialized once at server startup. For each request:
@@ -17,15 +22,13 @@ PHP is initialized once at server startup. For each request:
 3. The output buffer is captured
 4. The response is returned to the client
 
-There is no process fork, no socket communication, and no serialization overhead.
 
-## Performance Characteristics
+## Compared with CGI Mode
 
 | Metric | CGI Mode | SAPI Mode |
 |--------|----------|-----------|
-| Requests/sec | ~500 | **~10,000** |
-| Latency | ~50ms | **~1ms** |
-| Memory | Low | Medium |
+| PHP requests at the same time | `workers` | 1 |
+| PHP crash | Ends one request | Ends the server |
 | Process model | Fork per request | In-process |
 | Setup complexity | Easy | Requires libphp-embed |
 
@@ -81,7 +84,7 @@ cargo build --release --features php-embed
 
 ## Configuration
 
-The config is almost identical to CGI mode. VeloServe auto-detects SAPI when compiled with the feature:
+Set `mode = "embed"`. Without it, this build uses `php-cgi` as well:
 
 ```toml
 [server]
@@ -89,7 +92,7 @@ listen = "0.0.0.0:8080"
 
 [php]
 enable = true
-workers = 4
+mode = "embed"
 memory_limit = "256M"
 
 [[virtualhost]]
@@ -101,22 +104,18 @@ root = "/var/www/html"
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `workers` | Concurrent PHP executions (match CPU cores) | `4` |
 | `embed_stack_limit` | Stack size for PHP execution threads | `512M` |
 
 ```toml
 [php]
 enable = true
-workers = 16
+mode = "embed"
 embed_stack_limit = "512M"
 ```
 
-!!! tip "Worker count"
-    For SAPI mode, set `workers` equal to your CPU core count for optimal throughput. Each worker handles one PHP request at a time.
-
 ### OPcache Integration
 
-OPcache works with SAPI mode and provides a significant additional performance boost since compiled bytecode persists across requests:
+OPcache keeps compiled scripts in memory between requests:
 
 ```toml
 [php]
@@ -144,15 +143,6 @@ For file-based sessions, ensure the session save path is writable:
 sudo mkdir -p /var/lib/php/sessions
 sudo chown www-data:www-data /var/lib/php/sessions
 ```
-
-## WordPress & Magento Compatibility
-
-SAPI mode is fully compatible with:
-
-- **WordPress** — including WooCommerce, multisite, and all major plugins
-- **Magento 2** — including full page cache and ESI support
-- **Laravel** — Artisan, queues, and all framework features
-- **Drupal, Joomla** — and other PHP applications
 
 ## Error Logging
 

@@ -1,6 +1,6 @@
 # VeloServe Documentation
 
-Welcome to the official documentation for **VeloServe** — a high-performance web server written in Rust with embedded PHP support.
+Welcome to the official documentation for **VeloServe** — a web server written in Rust that runs PHP without PHP-FPM and has a page cache built in.
 
 VeloServe can run as a standalone server in CGI or SAPI mode, or as a **drop-in Apache replacement on cPanel servers** with full WHM integration.
 
@@ -30,7 +30,7 @@ VeloServe can run as a standalone server in CGI or SAPI mode, or as a **drop-in 
 
     ---
 
-    Maximum performance with PHP embedded via FFI. 10-100x faster than CGI.
+    PHP runs inside the server process, without a new process per request.
 
     [:octicons-arrow-right-24: SAPI Mode](standalone/sapi-mode.md)
 
@@ -49,12 +49,12 @@ VeloServe can run as a standalone server in CGI or SAPI mode, or as a **drop-in 
 | Feature | Description |
 |---------|-------------|
 | **Rust Core** | Memory-safe, async I/O with Tokio and Hyper |
-| **Embedded PHP** | PHP runs inside VeloServe via FFI — no process spawning |
-| **Multi-Layer Cache** | Page, object, and static asset caching with auto-invalidation |
+| **PHP without PHP-FPM** | Through `php-cgi`, the `vephp` worker, or embedded in the server |
+| **Page cache** | In memory and on disk or Redis, purged by tag, domain or page |
 | **Built-in CLI** | Cache purge/stats/warm plus config and service commands |
 | **HTTP/2 & TLS** | Modern protocols with SNI-based certificate resolution |
 | **cPanel Integration** | One-click Apache swap, WHM management UI, cPanel hook auto-sync |
-| **WordPress & Magento** | Platform-specific optimizations out of the box |
+| **WordPress & Magento** | WordPress cache plugin, and an invalidation API for Magento |
 
 ## Quick Install
 

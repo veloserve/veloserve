@@ -52,7 +52,6 @@ default_ttl = 3600
 
 [[virtualhost]]
 domain = "example.com"
-aliases = ["www.example.com"]
 root = "/var/www/example.com"
 platform = "wordpress"
 
@@ -73,14 +72,15 @@ exclude = [
 
 ## WordPress-Specific Settings
 
-### Platform Detection
+### What Works by Itself
 
-Setting `platform = "wordpress"` enables:
+- Requests with a `wordpress_logged_in_*`, session or WooCommerce cookie are never
+  cached.
+- Addresses without a matching file go to `index.php`, so permalinks work.
 
-- Automatic cache exclusions for admin pages and logged-in users
-- Cookie-based cache bypassing for `wordpress_logged_in_*` cookies
-- WooCommerce-aware cart and checkout exclusions
-- Clean URL routing through `index.php`
+Exclude the admin pages, cart and checkout from the cache yourself, as in the
+example above. `platform = "wordpress"` only tells
+`veloserve cache warm --deterministic` which usual pages to visit.
 
 ### WooCommerce
 
@@ -101,29 +101,31 @@ ini_settings = [
 
 ### Multisite
 
-For WordPress Multisite, add all domains as aliases:
+For WordPress Multisite, add one entry for each domain, with the same root:
 
 ```toml
 [[virtualhost]]
 domain = "example.com"
-aliases = ["www.example.com", "site2.example.com", "site3.example.com"]
+root = "/var/www/example.com"
+platform = "wordpress"
+
+[[virtualhost]]
+domain = "site2.example.com"
 root = "/var/www/example.com"
 platform = "wordpress"
 ```
 
 ## Performance Tips
 
-1. **Enable OPcache** — 2-5x improvement in PHP execution
-2. **Use SAPI mode** if possible — 10-100x faster than CGI
-3. **Enable the built-in cache** — eliminates PHP execution for cached pages
-4. **Use a Redis object cache** plugin alongside VeloServe's page cache
-5. **Set `opcache.validate_timestamps=0`** in production (use `1` in development)
+1. **Enable the built-in cache** — cached pages do not start PHP
+2. **Use a Redis object cache** plugin alongside VeloServe's page cache
+3. **Set enough PHP `workers`** for the uncached pages
 
 ## Troubleshooting
 
 ### Permalinks not working
 
-VeloServe handles clean URLs automatically when `platform = "wordpress"` is set. If permalinks don't work, verify the `.htaccess` file is not required (VeloServe does not read `.htaccess`).
+VeloServe handles clean URLs automatically. If permalinks don't work, verify the `.htaccess` file is not required (VeloServe does not read `.htaccess`).
 
 ### White screen of death
 

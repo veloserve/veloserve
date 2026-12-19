@@ -68,7 +68,7 @@ The first check must print `Verified OK` and the second `OK` after the name of y
 
 ### Requirements
 
-- Rust 1.70+ ([install](https://rustup.rs))
+- Rust 1.88+ ([install](https://rustup.rs))
 - PHP 8.x (for PHP support)
 
 ### CGI Mode (Default)
@@ -96,6 +96,9 @@ sudo cp target/release/veloserve /usr/local/bin/
 ```
 
 ## Docker
+
+There is no official image yet. This Dockerfile builds one; mount your
+configuration at `/etc/veloserve/veloserve.toml`:
 
 ```dockerfile
 FROM rust:latest as builder
