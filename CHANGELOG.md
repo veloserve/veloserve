@@ -19,9 +19,6 @@
   were never removed from memory. Headers, keys and tags now count towards
   `[cache] memory_limit` as well. Purging by tag also reaches pages that were
   loaded from the disk or Redis cache.
-- **Uploads and PHP responses over 8 MB work with `vephp`.** They failed with an
-  error page. The limit is now 1 GB, and uploads are still limited by
-  `[server] max_body_size`.
 - **PHP responses arrive complete** (#77). In CGI and socket mode, most headers
   set by PHP were dropped, and images, archives and other files sent by PHP were
   damaged. Pages that are compressed, or that vary on a header missing from the
@@ -31,6 +28,9 @@
   `listen` also accepts a list, so TCP and Unix sockets can be used together, and
   `unix_socket_mode` sets the socket permissions. Existing configurations are
   unaffected. `veloserve cache warm --api` accepts `unix:` addresses too.
+- **Uploads and PHP responses over 8 MB work with `vephp`.** They failed with an
+  error page. The limit is now 1 GB, and uploads are still limited by
+  `[server] max_body_size`.
 - **Configuration reload works** (#52). `SIGHUP`, `systemctl reload` and
   `veloserve config reload` apply the changed configuration, including virtual
   hosts, certificates, PHP settings and listen addresses, without dropping
