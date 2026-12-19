@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.7 - unreleased
+## 1.0.7 - 2026-12-19
 
 Security fixes only. **Everyone should upgrade:** all earlier releases let anyone
 read files outside the website's folder and use the control API without a token.
