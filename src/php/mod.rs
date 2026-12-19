@@ -724,6 +724,13 @@ impl PhpPool {
     }
 }
 
+/// Whether VeloServe and vephp run this file: `.php` or `.phtml`.
+pub fn is_php_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("php") || ext.eq_ignore_ascii_case("phtml"))
+}
+
 /// Find PHP binary on the system.
 ///
 /// Search order:
