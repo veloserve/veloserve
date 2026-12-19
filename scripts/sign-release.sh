@@ -56,6 +56,9 @@ publish() {
     if [[ "$(gh release view "$1" -R "$REPO" --json isDraft --jq .isDraft)" == "true" ]]; then
         gh release edit "$1" -R "$REPO" --draft=false
         echo "$1 is now public."
+        # Opens the pull request with the new links. It also runs every day.
+        gh workflow run update-release-version.yml -R "$REPO" ||
+            echo "Could not start the update of the links. It runs tomorrow by itself."
     fi
 }
 
