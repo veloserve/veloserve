@@ -223,7 +223,7 @@ const openInPanel = (page, text) => {
 const tries = {
     files: () => openInPanel("/files", "<b>Open public_html, then index.php.</b> Change the text, save it, and load the page again below."),
     services: () => openInPanel("/services", "<b>Stop veloserve here, then load the page again:</b> the website is gone. Start it and the website is back."),
-    limit: () => openInPanel("/accounts", "<b>This account has its own Linux user, folder and website.</b> You can suspend it, or delete it and create your own. Then open your website below by typing its address, such as http://mine.test/."),
+    limit: () => openInPanel("/accounts", "<b>This account has its own Linux user, folder and website.</b> You can suspend it, or delete it and create your own. Then upload an index.php under Files and type the address below, such as http://mine.test/."),
     async again() {
         const r = await load(current);
         say(r.cache === "HIT"
