@@ -34,6 +34,7 @@ read files outside the website's folder and use the control API without a token.
   as `.php5`, are refused.
 - Pages cached on disk or in Redis by an earlier release are ignored, because they
   can contain pages from outside a document root.
+- The TLS library is updated; the old version had known vulnerabilities.
 
 ### VeloServe server
 
