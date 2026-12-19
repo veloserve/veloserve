@@ -46,11 +46,8 @@ journalctl -u veloserve -f
 ## Configuration
 
 ```bash
-# Test config for errors
+# Test config for errors and show the main settings
 veloserve config test --config /etc/veloserve/veloserve.toml
-
-# Show parsed config
-veloserve config show --config /etc/veloserve/veloserve.toml
 
 # Print default config template
 veloserve config show-default
@@ -173,7 +170,7 @@ bash /usr/local/veloserve/cpanel/hooks/install-hooks.sh
 veloserve --version
 
 # Detailed version info
-veloserve version
+veloserve --version
 ```
 
 ## Next Steps

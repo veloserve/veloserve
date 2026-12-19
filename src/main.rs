@@ -2,13 +2,14 @@
 //!
 //! Entry point for the VeloServe server binary.
 
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use veloserve::cli::{self, CacheCommand, ConfigCommand};
-use veloserve::config::Config;
+use veloserve::config::{Config, ListenAddr};
 use veloserve::pid_file::{self, PidFile};
 use veloserve::server::{ReloadTrigger, Server};
 
@@ -20,7 +21,12 @@ use veloserve::server::{ReloadTrigger, Server};
 #[command(about = "High-performance web server with integrated PHP support", long_about = None)]
 struct Cli {
     /// Configuration file path
-    #[arg(short, long, default_value = "/etc/veloserve/veloserve.toml")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        default_value = "/etc/veloserve/veloserve.toml"
+    )]
     config: PathBuf,
 
     /// Enable verbose logging
@@ -42,6 +48,20 @@ enum Commands {
         /// Run in foreground (don't daemonize)
         #[arg(short, long)]
         foreground: bool,
+
+        /// Serve this directory for every domain, without a configuration file
+        /// and without caching. Stop with Ctrl+C.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+
+        /// Address to use with --root: IP:port or unix:/path/to.sock
+        #[arg(
+            long,
+            value_name = "ADDR",
+            requires = "root",
+            default_value = "0.0.0.0:8080"
+        )]
+        listen: ListenAddr,
     },
     /// Stop the server
     Stop,
@@ -63,7 +83,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let config_given = matches.value_source("config") == Some(ValueSource::CommandLine);
+    let cli = Cli::from_arg_matches(&matches)?;
 
     // Initialize logging
     let log_level = if cli.verbose { "debug" } else { "info" };
@@ -77,7 +99,18 @@ async fn main() -> anyhow::Result<()> {
 
     // Handle commands
     match cli.command {
-        Some(Commands::Start { foreground }) => {
+        Some(Commands::Start {
+            root: Some(root),
+            listen,
+            ..
+        }) => {
+            anyhow::ensure!(
+                !config_given,
+                "use either --root or --config; with a configuration file, set the directory there"
+            );
+            serve_directory(&root, listen).await?;
+        }
+        Some(Commands::Start { foreground, .. }) => {
             start_server(&cli.config, &cli.pid_file, foreground).await?;
         }
         Some(Commands::Stop) => {
@@ -104,6 +137,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Serve one directory, for `start --root`.
+///
+/// There is no configuration to reload and no PID file, so `veloserve stop` and
+/// `config reload` keep addressing the configured server.
+async fn serve_directory(root: &Path, listen: ListenAddr) -> anyhow::Result<()> {
+    let config = Config::for_directory(root, listen)
+        .map_err(|e| anyhow::anyhow!("cannot serve {}: {}", root.display(), e))?;
+
+    info!(
+        "Serving {} on {}",
+        config.virtualhost[0].root,
+        config.server.listen_display()
+    );
+    Server::new(config).run().await
 }
 
 async fn start_server(config_path: &Path, pid_file: &Path, foreground: bool) -> anyhow::Result<()> {

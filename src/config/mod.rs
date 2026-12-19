@@ -82,6 +82,32 @@ impl Config {
         Ok(config)
     }
 
+    /// Defaults that serve `root` for every domain on `listen`.
+    ///
+    /// Nothing is cached, so changed files show up at once.
+    pub fn for_directory(root: &Path, listen: ListenAddr) -> std::io::Result<Self> {
+        // PHP gets this path, and needs it absolute.
+        let root = root.canonicalize()?;
+        if !root.is_dir() {
+            return Err(std::io::Error::other("not a directory"));
+        }
+
+        let mut config = Config::default();
+        config.server.listen = vec![listen];
+        config.cache.enable = false;
+        config.virtualhost = vec![VirtualHostConfig {
+            domain: "*".to_string(),
+            root: root.to_string_lossy().into_owned(),
+            platform: None,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            cache: None,
+            index: default_index_files(),
+            error_pages: Default::default(),
+        }];
+        Ok(config)
+    }
+
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), ConfigError> {
         // Validate server settings

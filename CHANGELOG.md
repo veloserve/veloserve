@@ -19,6 +19,10 @@
   were never removed from memory. Headers, keys and tags now count towards
   `[cache] memory_limit` as well. Purging by tag also reaches pages that were
   loaded from the disk or Redis cache.
+- **`veloserve start --root <dir> --listen <address>` works.** It is the first
+  command in the README and the installer, but failed with an error. It serves one
+  directory without a configuration file. `--config` is now also accepted after
+  the command, as in `veloserve config test --config <file>`.
 - **PHP responses arrive complete** (#77). In CGI and socket mode, most headers
   set by PHP were dropped, and images, archives and other files sent by PHP were
   damaged. Pages that are compressed, or that vary on a header missing from the
