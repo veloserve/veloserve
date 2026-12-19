@@ -19,6 +19,10 @@
   were never removed from memory. Headers, keys and tags now count towards
   `[cache] memory_limit` as well. Purging by tag also reaches pages that were
   loaded from the disk or Redis cache.
+- **`/api/v1/cache/purge` refuses requests it does not understand.** A path without
+  a domain, a misspelled parameter or an empty value purged the cache of every
+  site. They now get `400` and purge nothing. Only a request without parameters
+  purges everything.
 - **PHP responses arrive complete** (#77). In CGI and socket mode, most headers
   set by PHP were dropped, and images, archives and other files sent by PHP were
   damaged. Pages that are compressed, or that vary on a header missing from the

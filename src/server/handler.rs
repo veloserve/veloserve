@@ -827,30 +827,37 @@ impl RequestHandler {
         &self,
         req: &Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
-        let query = req.uri().query().unwrap_or("");
-        let tag = self.query_param(query, "tag");
-        let domain = self.query_param(query, "domain");
-        let key = self.query_param(query, "key");
-        let path = self.query_param(query, "path");
+        let target = match PurgeTarget::from_query(req.uri().query().unwrap_or("")) {
+            Ok(target) => target,
+            Err(message) => {
+                return self.json_error_response(StatusCode::BAD_REQUEST, &message, None)
+            }
+        };
 
-        let message = if let Some(key) = key {
-            self.cache.remove(&key).await;
-            format!("Purged cache key: {}", key)
-        } else if let (Some(domain), Some(path)) = (domain.clone(), path) {
-            let base_key = build_page_cache_key(&domain, &path);
-            let key_prefix = format!("{}:", base_key);
-            let mut purged = self.cache.purge_by_prefix_count(&key_prefix).await;
-            purged += self.cache.remove_with_count(&base_key).await;
-            format!("Purged page cache entries: {} ({})", key_prefix, purged)
-        } else if let Some(domain) = domain {
-            self.cache.purge_by_tag(&format!("domain:{}", domain)).await;
-            format!("Purged cache for domain: {}", domain)
-        } else if let Some(tag) = tag {
-            self.cache.purge_by_tag(&tag).await;
-            format!("Purged cache tag: {}", tag)
-        } else {
-            self.cache.purge_all().await;
-            "Purged all cache entries".to_string()
+        let message = match target {
+            PurgeTarget::Key(key) => {
+                self.cache.remove(&key).await;
+                format!("Purged cache key: {}", key)
+            }
+            PurgeTarget::Page { domain, path } => {
+                let base_key = build_page_cache_key(&domain, &path);
+                let key_prefix = format!("{}:", base_key);
+                let mut purged = self.cache.purge_by_prefix_count(&key_prefix).await;
+                purged += self.cache.remove_with_count(&base_key).await;
+                format!("Purged page cache entries: {} ({})", key_prefix, purged)
+            }
+            PurgeTarget::Domain(domain) => {
+                self.cache.purge_by_tag(&format!("domain:{}", domain)).await;
+                format!("Purged cache for domain: {}", domain)
+            }
+            PurgeTarget::Tag(tag) => {
+                self.cache.purge_by_tag(&tag).await;
+                format!("Purged cache tag: {}", tag)
+            }
+            PurgeTarget::All => {
+                self.cache.purge_all().await;
+                "Purged all cache entries".to_string()
+            }
         };
 
         self.json_response(serde_json::json!({
@@ -1962,6 +1969,59 @@ impl RequestHandler {
             payload["request_id"] = serde_json::Value::String(request_id);
         }
         self.json_response_with_status(status, payload)
+    }
+}
+
+/// What `/api/v1/cache/purge` was asked to purge.
+#[derive(Debug, PartialEq, Eq)]
+enum PurgeTarget {
+    All,
+    Key(String),
+    Tag(String),
+    Domain(String),
+    Page { domain: String, path: String },
+}
+
+impl PurgeTarget {
+    /// Only an empty query means "everything". Anything not understood is an
+    /// error: ignoring it would empty the cache of every site on the server.
+    fn from_query(query: &str) -> std::result::Result<Self, String> {
+        let (mut key, mut tag, mut domain, mut path) = (None, None, None, None);
+
+        for part in query.split('&').filter(|part| !part.is_empty()) {
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            let slot = match name {
+                "key" => &mut key,
+                "tag" => &mut tag,
+                "domain" => &mut domain,
+                "path" => &mut path,
+                _ => {
+                    return Err(format!(
+                        "unknown parameter \"{}\": use key, tag, domain, or domain with path",
+                        name
+                    ))
+                }
+            };
+            if value.is_empty() {
+                return Err(format!("parameter \"{}\" has no value", name));
+            }
+            let value = percent_encoding::percent_decode_str(value)
+                .decode_utf8_lossy()
+                .into_owned();
+            if slot.replace(value).is_some() {
+                return Err(format!("parameter \"{}\" is given more than once", name));
+            }
+        }
+
+        match (key, tag, domain, path) {
+            (None, None, None, None) => Ok(Self::All),
+            (Some(key), None, None, None) => Ok(Self::Key(key)),
+            (None, Some(tag), None, None) => Ok(Self::Tag(tag)),
+            (None, None, Some(domain), None) => Ok(Self::Domain(domain)),
+            (None, None, Some(domain), Some(path)) => Ok(Self::Page { domain, path }),
+            (None, None, None, Some(_)) => Err("path needs a domain as well".to_string()),
+            _ => Err("use only one of key, tag and domain".to_string()),
+        }
     }
 }
 

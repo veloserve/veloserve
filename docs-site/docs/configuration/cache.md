@@ -156,6 +156,10 @@ POST /api/v1/cache/warm
 # { "urls": ["/", "/shop"], "domain": "example.com", "trigger": "manual" }
 ```
 
+A purge with an unknown or empty parameter, or with a path but no domain, is
+refused with `400` and purges nothing. Only a purge without parameters empties
+the whole cache.
+
 ## Cache Management CLI
 
 ```bash
