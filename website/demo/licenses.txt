@@ -1,0 +1,26 @@
+Software in the browser demo at https://veloserve.io/demo
+
+Everything runs as separate, unmodified programs. Exact versions of the Alpine and Debian packages:
+https://veloserve.io/demo/runtime.txt
+
+VeloServe                MIT                   https://github.com/veloserve/veloserve
+unkernel, with Linux     GPL-2.0, SDK: MIT     https://github.com/pithings/unkernel
+  Versions, source code and notices of its parts: https://veloserve.io/demo/files/THIRD-PARTY.md
+  License texts: https://veloserve.io/demo/files/LICENSE and https://veloserve.io/demo/files/LICENSE-MIT
+xterm.js                 MIT                   https://github.com/xtermjs/xterm.js
+
+From Alpine Linux, source code: https://gitlab.alpinelinux.org/alpine/aports
+  PHP                    PHP-3.01              https://www.php.net/license/3_01.txt
+                         This product includes PHP software, freely available from http://www.php.net/software/
+  musl                   MIT                   https://musl.libc.org
+  libxml2                MIT                   https://gitlab.gnome.org/GNOME/libxml2
+  pcre2                  BSD-3-Clause          https://github.com/PCRE2Project/pcre2
+  zlib                   Zlib                  https://zlib.net
+  xz (liblzma)           0BSD                  https://tukaani.org/xz/
+  ncurses                MIT (X11 variant)     https://invisible-island.net/ncurses/
+  libedit                BSD-3-Clause          https://www.thrysoee.dk/editline/
+  argon2                 Apache-2.0 / CC0-1.0  https://github.com/P-H-C/phc-winner-argon2
+
+From Debian, source code: https://sources.debian.org/src/glibc/ and https://sources.debian.org/src/gcc-14/
+  glibc                  LGPL-2.1-or-later     https://www.gnu.org/software/libc/
+  libgcc                 GPL-3.0 with the GCC Runtime Library Exception   https://gcc.gnu.org

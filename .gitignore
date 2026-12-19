@@ -42,3 +42,4 @@ releases/
 website/.vercel
 website/node_modules/
 core
+/website/demo/files/

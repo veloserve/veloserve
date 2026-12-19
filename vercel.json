@@ -1,4 +1,5 @@
 {
+  "buildCommand": "scripts/browser-demo/fetch.sh",
   "outputDirectory": "website",
   "rewrites": [
     { "source": "/pricing", "destination": "/pricing.html" }
@@ -7,7 +8,7 @@
     { "source": "/github", "destination": "https://github.com/veloserve/veloserve", "permanent": true },
     { "source": "/docs", "destination": "https://docs.veloserve.io", "permanent": true },
     { "source": "/docs/:path*", "destination": "https://docs.veloserve.io/:path*", "permanent": true },
-    { "source": "/try", "destination": "https://ona.com/#https://github.com/veloserve/veloserve", "permanent": true },
+    { "source": "/try", "destination": "/demo", "permanent": false },
     { "source": "/download", "destination": "https://github.com/veloserve/veloserve/releases", "permanent": true }
   ],
   "headers": [
