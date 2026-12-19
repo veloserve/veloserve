@@ -123,44 +123,10 @@ document.addEventListener('DOMContentLoaded', () => {
         
         codeObserver.observe(codeContent);
     }
-
-    // Performance numbers animation
-    const animateValue = (element, start, end, duration) => {
-        let startTimestamp = null;
-        const step = (timestamp) => {
-            if (!startTimestamp) startTimestamp = timestamp;
-            const progress = Math.min((timestamp - startTimestamp) / duration, 1);
-            const value = Math.floor(progress * (end - start) + start);
-            element.textContent = value.toLocaleString();
-            if (progress < 1) {
-                window.requestAnimationFrame(step);
-            }
-        };
-        window.requestAnimationFrame(step);
-    };
-
-    // Observe stats for animation
-    const statsObserver = new IntersectionObserver((entries) => {
-        entries.forEach(entry => {
-            if (entry.isIntersecting) {
-                const value = entry.target.querySelector('.stat-value');
-                if (value && value.textContent.includes('10,000')) {
-                    // Animate the requests/sec number
-                    animateValue(value, 0, 10000, 1500);
-                    value.textContent = '~10,000';
-                }
-                statsObserver.unobserve(entry.target);
-            }
-        });
-    }, { threshold: 0.5 });
-
-    document.querySelectorAll('.benchmark-row.highlight').forEach(row => {
-        statsObserver.observe(row);
-    });
 });
 
 // Add some console flair
 console.log('%c⚡ VeloServe', 'font-size: 24px; font-weight: bold; color: #f97316;');
-console.log('%cHigh-performance web server with embedded PHP', 'font-size: 14px; color: #a1a1aa;');
+console.log('%cWeb server written in Rust, with embedded PHP', 'font-size: 14px; color: #a1a1aa;');
 console.log('%chttps://github.com/veloserve/veloserve', 'font-size: 12px; color: #71717a;');
 
