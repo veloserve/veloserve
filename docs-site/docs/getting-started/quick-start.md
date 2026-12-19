@@ -4,7 +4,8 @@ Get VeloServe running in under 2 minutes.
 
 !!! tip "Try it first, without installing"
     [veloserve.io/demo](https://veloserve.io/demo) runs VeloServe with PHP in your browser tab. You can see
-    the page cache work, edit a PHP page and use a terminal. It needs a current Chrome, Edge, Firefox or
+    the page cache work, edit a PHP page and use a terminal. A second button adds the VeloPanel control
+    panel with one website set up. The demo needs a current Chrome, Edge, Firefox or
     Safari. Do not measure speed there: everything is much slower than on a real server.
 
 ## One-Line Install
