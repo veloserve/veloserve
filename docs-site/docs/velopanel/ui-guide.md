@@ -1,12 +1,12 @@
 # VeloPanel UI Guide
 
-VeloPanel ships with a modern dark-themed web interface built with Svelte 5. Access it at `http://your-server:7070` after installation.
+VeloPanel ships with a modern dark-themed web interface built with Svelte 5. Access it at `https://your-server:7070` after installation.
 
 ## Initial Setup
 
 On first launch, VeloPanel shows the **Setup** screen where you create your administrator account.
 
-1. Open `http://your-server:7070` in your browser
+1. Open `https://your-server:7070` in your browser
 2. Enter a **username** (min 3 characters) and **password** (min 8 characters)
 3. Confirm the password and click **Create Admin Account**
 4. You'll be automatically logged in and redirected to the Dashboard
@@ -182,7 +182,7 @@ Click **+ Provision SSL** to open the modal:
 
 VeloPanel uses the built-in ACME client to:
 
-- Register with Let's Encrypt (using the configured `acme_email`)
+- Register with Let's Encrypt
 - Place HTTP-01 challenge files in the domain's webroot
 - Obtain and save the certificate and private key
 - Update the VeloServe vhost config with SSL paths
@@ -191,7 +191,6 @@ VeloPanel uses the built-in ACME client to:
 !!! note "Requirements"
     - The domain's DNS must point to your server
     - Port 80 must be accessible from the internet
-    - `acme_email` must be set in the VeloPanel config
 
 ### Auto-Renewal
 

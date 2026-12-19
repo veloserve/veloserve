@@ -178,7 +178,6 @@ curl -s -X POST http://localhost:7070/api/domains \
 VeloPanel includes a built-in ACME client for Let's Encrypt. Certificates are provisioned via HTTP-01 challenge and stored in `/etc/veloserve/ssl/`.
 
 !!! note "Prerequisites"
-    - Set `acme_email` in your config
     - The domain must resolve to this server on port 80
 
 ### Provision a certificate
