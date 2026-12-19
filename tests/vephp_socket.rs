@@ -191,6 +191,22 @@ async fn post_bodies_reach_php_through_vephp() -> Result<()> {
     Ok(())
 }
 
+/// Uploads and downloads over 8 MB used to fail in socket mode.
+#[tokio::test]
+async fn large_bodies_pass_through_vephp_in_both_directions() -> Result<()> {
+    let stack = Stack::start().await?;
+    let upload = "0123456789abcdef".repeat(20 * 1024 * 1024 / 16);
+
+    let (status, _, body) = send(stack.addr, Method::POST, "/index.php", &upload).await?;
+
+    assert_eq!(status, StatusCode::OK);
+    let (_, echoed) = body.split_once("body=").context("no body in response")?;
+    // Not assert_eq: a failure would print 40 MB.
+    assert!(echoed == upload, "{} bytes came back", echoed.len());
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn concurrent_requests_all_succeed() -> Result<()> {
     let stack = Stack::start().await?;

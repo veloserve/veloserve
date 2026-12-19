@@ -19,6 +19,9 @@
   were never removed from memory. Headers, keys and tags now count towards
   `[cache] memory_limit` as well. Purging by tag also reaches pages that were
   loaded from the disk or Redis cache.
+- **Uploads and PHP responses over 8 MB work with `vephp`.** They failed with an
+  error page. The limit is now 1 GB, and uploads are still limited by
+  `[server] max_body_size`.
 - **PHP responses arrive complete** (#77). In CGI and socket mode, most headers
   set by PHP were dropped, and images, archives and other files sent by PHP were
   damaged. Pages that are compressed, or that vary on a header missing from the
