@@ -6,7 +6,7 @@ h1{font-size:28px;line-height:1.2}a{color:#c2410c}.time{font:600 20px ui-monospa
 input,button{font:inherit;padding:8px 12px;border:1px solid #bbb;border-radius:6px}button{background:#c2410c;color:#fff;border-color:#c2410c}`;
 
 export const site = {
-    "/srv/www/index.php": `<?php
+    "index.php": `<?php
 if (strtok($_SERVER['REQUEST_URI'], '?') !== '/') {
     http_response_code(404);
     exit('<h1>Not found</h1><p><a href="/">Back to the start</a></p>');
@@ -22,7 +22,7 @@ $name = 'VeloServe';
 <p>Load it again. If the time stays the same, the page came from the cache and PHP did not run.</p>
 <p><a href="/guestbook.php">Guestbook</a> (a page that is never cached)</p>
 `,
-    "/srv/www/guestbook.php": `<?php
+    "guestbook.php": `<?php
 header('Cache-Control: no-store');
 $file = '/srv/data/guestbook.txt';
 if (trim($_POST['message'] ?? '') !== '') {
@@ -45,9 +45,24 @@ $messages = is_file($file) ? array_reverse(file($file, FILE_IGNORE_NEW_LINES)) :
 </ul>
 <p><a href="/">Back to the start</a></p>
 `,
-    "/srv/www/style.css": style,
-    "/srv/www/.env": "DB_PASSWORD=not-a-real-password\n",
+    "style.css": style,
+    ".env": "DB_PASSWORD=not-a-real-password\n",
 };
+
+// The website VeloPanel manages. Not cached, so that a change made in the panel shows at once.
+export const panelIndex = `<?php
+header('Cache-Control: no-store');
+$name = 'VeloPanel';
+?>
+<!DOCTYPE html>
+<style><?php readfile(__DIR__ . '/style.css'); ?></style>
+
+<h1>Hello from <?= $name ?>!</h1>
+<p>This is the website of the account <b>demo</b>. PHP <?= PHP_VERSION ?> made this page at</p>
+<p class="time"><?= date('H:i:s') ?> UTC</p>
+<p>Change this page under <b>Files</b> in VeloPanel, then load it again.</p>
+<p><a href="/guestbook.php">Guestbook</a></p>
+`;
 
 export const config = `[server]
 listen = "127.0.0.1:80"
@@ -72,11 +87,12 @@ root = "/srv/www"
 index = ["index.php", "index.html"]
 `;
 
-export const welcome = (version) => `VeloServe ${version} is running.
+export const welcome = (version, www, withPanel) => `VeloServe ${version} is running.
 
-  Website        /srv/www
+  Website        ${www}
   Configuration  /etc/veloserve/veloserve.toml
-  Live log       tail -f /var/log/veloserve/veloserve.log
-  Cache numbers  wget -qO- --header "Authorization: Bearer $VELOSERVE_API_TOKEN" localhost/api/v1/cache/stats
+  Live log       tail -f ${withPanel ? `/var/log/veloserve.log
+  Web server     systemctl status veloserve` : `/var/log/veloserve/veloserve.log
+  Cache numbers  wget -qO- --header "Authorization: Bearer $VELOSERVE_API_TOKEN" localhost/api/v1/cache/stats`}
 
 `;

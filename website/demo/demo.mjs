@@ -1,24 +1,26 @@
 // Boots Linux in the page (unkernel), starts the released VeloServe in it, and shows its website.
 import { checkSupport, createKernel } from "./files/web.mjs";
-import { site, config, welcome, TOKEN } from "./site.mjs";
+import { createBrowser } from "./guest-http.mjs";
+import * as panel from "./panel.mjs";
+import { site, panelIndex, config, welcome, TOKEN } from "./site.mjs";
 
 const $ = (id) => document.getElementById(id);
 const FILES = "/demo/files/";
-const ORIGIN = "http://localhost";
 
-// Firefox has no Request.body. unkernel only sends a body when it is there, and then reads it with
-// arrayBuffer(), so without this every form would arrive empty.
-if (!("body" in Request.prototype)) {
-    Object.defineProperty(Request.prototype, "body", { get() { return !["GET", "HEAD"].includes(this.method); } });
-}
-
-let vm;
+let vm, browser;
+let withPanel = false;
+let host = "localhost";
+let www = "/srv/www";
 let current = "/";
 
 const info = await fetch(`${FILES}demo.json`, { cache: "no-cache" }).then((r) => r.json())
     .catch(() => ({ version: "", megabytes: 20 })); // then the start itself reports the problem
 document.querySelector(".version").textContent = info.version;
 document.querySelector(".megabytes").textContent = info.megabytes;
+if (info.panelMegabytes && "serviceWorker" in navigator) {
+    document.querySelector(".panel-megabytes").textContent = info.megabytes + info.panelMegabytes;
+    $("go-panel").hidden = false;
+}
 
 const stage = (text, part) => {
     $("stage").textContent = text;
@@ -27,7 +29,7 @@ const stage = (text, part) => {
 };
 
 function fail(title, detail) {
-    $("loading").hidden = $("go").hidden = $("size").hidden = true;
+    $("loading").hidden = $("choices").hidden = true;
     const box = $("problem");
     box.replaceChildren();
     const strong = document.createElement("strong");
@@ -46,6 +48,12 @@ async function download(url) {
     return new Uint8Array(await res.arrayBuffer());
 }
 
+// Unpacked here, because the guest needs seconds for it.
+const unpack = async (url) => {
+    const tar = new Blob([await download(url)]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(tar).arrayBuffer());
+};
+
 /** Runs a shell command as root in the guest. */
 async function run(command, input) {
     const r = await vm.exec("sh", ["-c", command], { user: "root", cwd: "/", ...(input === undefined ? {} : { input }) });
@@ -53,17 +61,70 @@ async function run(command, input) {
     return r.stdout;
 }
 
+// All in one script, because starting a program in the guest is slow.
+const writeFiles = (files) => run("sh -e", Object.entries(files)
+    .map(([path, text]) => `cat > ${path} << 'END-OF-FILE'\n${text.replace(/\n$/, "")}\nEND-OF-FILE\n`).join(""));
+
+/** Sends a request to a web server in the guest. */
+async function request(port, path, { method = "GET", headers = {}, body, to = host } = {}) {
+    const answer = await browser.request({ host: to, port, path, method, body, mode: "navigate", headers: Object.entries(headers) });
+    return new Response([204, 205, 304].includes(answer.status) ? null : answer.body, answer);
+}
+
+async function answers(port, path) {
+    for (let i = 0; ; i++) {
+        try {
+            return await (await request(port, path)).text();
+        } catch (error) {
+            if (i > 150) throw error;
+            await new Promise((r) => setTimeout(r, 100));
+        }
+    }
+}
+
+function showHost(name) {
+    host = name;
+    $("origin").textContent = `http://${host}`;
+}
+
+async function startServer() {
+    stage("Starting VeloServe…", 0.95);
+    await run("mkdir -p /srv/www");
+    await writeFiles({ ...siteFiles(), "/etc/veloserve/veloserve.toml": config });
+    await run("setsid veloserve --config /etc/veloserve/veloserve.toml > /var/log/veloserve/veloserve.log 2>&1 < /dev/null &");
+    await answers(80, "/health");
+}
+
+async function startPanel(archive) {
+    stage("Starting VeloPanel…", 0.95);
+    await run("mkdir -p /usr/local/bin /etc/systemd/system /var/lib/velopanel && tar -x -C /usr/local/bin && ln -s /usr/bin/veloserve /usr/local/bin/", archive);
+    await writeFiles({ ...panel.programs, ...panel.files });
+    await run(`hostname demo && chmod 755 ${Object.keys(panel.programs).join(" ")} && systemctl start velopanel`);
+    await answers(7070, "/api/health");
+    stage("Setting up a website…", 0.98);
+    const session = await panel.setUp(browser);
+    www = `${panel.HOME}/public_html`;
+    showHost(panel.DOMAIN);
+    await run(`rm -f ${www}/index.html`);
+    await writeFiles(siteFiles());
+    await run(`chown -R demo:demo ${www} && chmod 777 /srv/data`);
+    await answers(80, "/health");
+    await panel.showPanel($("panel"), browser, session);
+}
+
+const siteFiles = () => Object.fromEntries(Object.entries({ ...site, ...(withPanel && { "index.php": panelIndex }) }).map(([name, text]) => [`${www}/${name}`, text]));
+
 async function boot() {
     const support = await checkSupport();
     if (!support.ok) {
         fail("Your browser cannot run this yet.", "It needs a current Chrome, Edge, Firefox or Safari.");
         return;
     }
-    $("go").hidden = $("size").hidden = true;
+    $("choices").hidden = true;
     $("loading").hidden = false;
     stage("Downloading…", 0);
 
-    const archives = Promise.all([download("/demo/runtime.tar.gz"), download(`${FILES}veloserve.tar.gz`)]);
+    const archives = Promise.all([unpack("/demo/runtime.tar.gz"), unpack(`${FILES}veloserve.tar.gz`), withPanel && unpack(`${FILES}velopanel.tar.gz`)]);
     archives.catch(() => {}); // reported where it is awaited
     // As a blob, because unkernel reads parts of it and not every web server can send parts.
     const image = URL.createObjectURL(new Blob([await download(`${FILES}alpine.erofs`)]));
@@ -77,30 +138,23 @@ async function boot() {
             else if (p.stage === "start") stage("Starting Linux…", 0.85);
         },
     });
-    const [runtime, server] = await archives;
+    browser = createBrowser(vm);
+    const [runtime, server, panelArchive] = await archives;
     stage("Installing VeloServe and PHP…", 0.9);
-    await run("tar -xz -C /", runtime);
-    await run("tar -xz -C /usr/bin && mkdir -p /srv/www /srv/data /etc/veloserve /var/log/veloserve", server);
-    for (const [path, text] of Object.entries({ ...site, "/etc/veloserve/veloserve.toml": config, "/etc/motd": welcome(info.version) })) {
-        await run(`cat > ${path}`, text);
-    }
-    stage("Starting VeloServe…", 0.95);
-    await run("setsid veloserve --config /etc/veloserve/veloserve.toml > /var/log/veloserve/veloserve.log 2>&1 < /dev/null &");
-    for (let i = 0; ; i++) {
-        try {
-            await (await vm.fetch(`${ORIGIN}/health`)).text();
-            break;
-        } catch (error) {
-            if (i > 150) throw error;
-            await new Promise((r) => setTimeout(r, 100));
-        }
-    }
+    await run("tar -x -C /", runtime);
+    await run("tar -x -C /usr/bin && mkdir -p /srv/data /etc/veloserve /var/log/veloserve", server);
+    await (withPanel ? startPanel(panelArchive) : startServer());
+    await writeFiles({ "/etc/motd": welcome(info.version, www, withPanel) });
+    for (const button of document.querySelectorAll("[data-with]")) button.hidden = button.dataset.with !== (withPanel ? "panel" : "server");
+    $("panel-pane").hidden = $("about-panel").hidden = !withPanel;
 
     $("start").hidden = true;
     $("demo").hidden = $("about").hidden = false;
-    $("code").value = site["/srv/www/index.php"];
+    $("code").value = withPanel ? panelIndex : site["index.php"];
     await load("/");
-    say("<b>It runs.</b> VeloServe made this page with PHP and kept a copy. Load it again to see the difference.");
+    say(withPanel
+        ? "<b>It runs.</b> You are signed in to VeloPanel as the admin of this server. Below it is the website it manages."
+        : "<b>It runs.</b> VeloServe made this page with PHP and kept a copy. Load it again to see the difference.");
     await terminal();
 }
 
@@ -128,13 +182,16 @@ function fact(name, value, className = "") {
 }
 
 async function load(path, body) {
-    const url = new URL(path, `${ORIGIN}${current}`);
-    if (url.origin !== ORIGIN) return say("That link leaves the demo.");
+    const url = new URL(path, `http://${host}${current}`);
+    if (url.host !== host) {
+        if (!withPanel) return say("That link leaves the demo.");
+        showHost(url.host); // a website the visitor created in the panel
+    }
     current = url.pathname + url.search;
     $("path").value = current;
     const init = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body };
     const started = performance.now();
-    const res = await vm.fetch(url.href, init);
+    const res = await request(80, current, init);
     const text = await res.text();
     const ms = performance.now() - started;
     const cache = res.headers.get("x-cache");
@@ -149,7 +206,7 @@ async function load(path, body) {
 }
 
 const api = (path, token) =>
-    vm.fetch(`${ORIGIN}/api/v1/${path}`, { method: "POST", headers: { "Content-Length": "0", ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+    request(80, `/api/v1/${path}`, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {} });
 
 const purge = async () => {
     const res = await api("cache/purge", TOKEN);
@@ -157,12 +214,21 @@ const purge = async () => {
     if (!res.ok) throw new Error(`purge: ${res.status}`);
 };
 
+const openInPanel = (page, text) => {
+    $("panel").contentWindow.location.hash = page;
+    $("panel-pane").scrollIntoView({ behavior: "smooth", block: "center" });
+    say(text);
+};
+
 const tries = {
+    files: () => openInPanel("/files", "<b>Open public_html, then index.php.</b> Change the text, save it, and load the page again below."),
+    services: () => openInPanel("/services", "<b>Stop veloserve here, then load the page again:</b> the website is gone. Start it and the website is back."),
+    limit: () => openInPanel("/accounts", "<b>This account has its own Linux user, folder and website.</b> You can suspend it, or delete it and create your own. Then upload an index.php under Files and type the address below, such as http://mine.test/."),
     async again() {
         const r = await load(current);
         say(r.cache === "HIT"
             ? `<b>From the cache in ${r.ms.toFixed(0)} ms.</b> PHP did not run, so the time on the page stays the same.`
-            : `<b>PHP made this page in ${r.ms.toFixed(0)} ms.</b> ${current === "/" ? "Load it again to get the copy from the cache." : "This page is never stored in the cache."}`);
+            : `<b>PHP made this page in ${r.ms.toFixed(0)} ms.</b> ${current === "/" && !withPanel ? "Load it again to get the copy from the cache." : "This page is never stored in the cache."}`);
     },
     async purge() {
         await purge();
@@ -170,7 +236,7 @@ const tries = {
         say(`<b>The cache is empty, so PHP made the page again</b> in ${r.ms.toFixed(0)} ms. Look at the new time on the page.`);
     },
     async secret() {
-        const real = (await run("cat /srv/www/.env")).trim();
+        const real = (await run(`cat ${www}/.env`)).trim();
         const r = await load("/.env");
         const span = document.createElement("code");
         span.textContent = real;
@@ -190,7 +256,9 @@ const tries = {
 
 const report = (error) => {
     console.error(error);
-    say("<b>That did not work.</b> If you stopped VeloServe in the terminal, reload this page to start over.");
+    say(withPanel
+        ? "<b>The website does not answer.</b> If you stopped VeloServe, start it again under Services in VeloPanel."
+        : "<b>That did not work.</b> If you stopped VeloServe in the terminal, reload this page to start over.");
 };
 
 document.querySelectorAll("[data-try]").forEach((button) =>
@@ -205,10 +273,10 @@ $("address").addEventListener("submit", (event) => {
 });
 $("save").addEventListener("click", async () => {
     try {
-        await run("cat > /srv/www/index.php", $("code").value);
-        await purge();
+        await run(`cat > ${www}/index.php`, $("code").value);
+        if (!withPanel) await purge();
         await load("/");
-        say("<b>Saved.</b> The cache was emptied too, so you see your change at once.");
+        say(withPanel ? "<b>Saved.</b> The website shows your change." : "<b>Saved.</b> The cache was emptied too, so you see your change at once.");
     } catch (error) { report(error); }
 });
 
@@ -223,7 +291,7 @@ function show(name) {
 $("tab-terminal").addEventListener("click", () => show("terminal"));
 $("tab-editor").addEventListener("click", async () => {
     show("editor");
-    $("code").value = await run("cat /srv/www/index.php").catch(() => $("code").value);
+    $("code").value = await run(`cat ${www}/index.php`).catch(() => $("code").value);
 });
 
 async function terminal() {
@@ -233,7 +301,7 @@ async function terminal() {
     term.open($("terminal"));
     fit.fit();
     const shell = await vm.spawn("sh", ["-c", "cat /etc/motd; exec sh"], {
-        user: "root", cwd: "/srv/www", cols: term.cols, rows: term.rows,
+        user: "root", cwd: www, cols: term.cols, rows: term.rows,
         env: { PS1: "demo:\\w# ", VELOSERVE_API_TOKEN: TOKEN },
     });
     term.onData((data) => shell.write(data));
@@ -243,8 +311,9 @@ async function terminal() {
     shell.ended.then(() => term.write("\r\nThe shell has ended. Reload the page to start over.\r\n"));
 }
 
-$("go").addEventListener("click", () => {
-    $("go").disabled = true;
+for (const button of [$("go"), $("go-panel")]) button.addEventListener("click", () => {
+    withPanel = button === $("go-panel");
+    $("go").disabled = $("go-panel").disabled = true;
     boot().catch((error) => {
         console.error(error);
         fail("The demo could not start.", `${error.message}. Reload the page to try again.`);
