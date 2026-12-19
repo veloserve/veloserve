@@ -3,13 +3,13 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VeloServe - High-Performance Web Server with Embedded PHP</title>
-    <meta name="description" content="VeloServe is a blazing-fast web server written in Rust with embedded PHP support. 10-100x faster than traditional setups.">
+    <title>VeloServe - Web Server with Embedded PHP</title>
+    <meta name="description" content="VeloServe is an open source web server written in Rust. It runs PHP without PHP-FPM and has a page cache built in.">
     <meta name="keywords" content="web server, PHP, Rust, high performance, WordPress, Magento, nginx alternative">
     
     <!-- Open Graph -->
     <meta property="og:title" content="VeloServe - Embedded PHP Web Server">
-    <meta property="og:description" content="Blazing-fast web server with PHP embedded via FFI. 10-100x faster than PHP-FPM.">
+    <meta property="og:description" content="Open source web server written in Rust. Runs PHP without PHP-FPM, with a page cache built in.">
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://veloserve.io">
     
@@ -33,7 +33,6 @@
             </a>
             <div class="nav-links">
                 <a href="#features">Features</a>
-                <a href="#performance">Performance</a>
                 <a href="#install">Install</a>
                 <a href="#downloads">Downloads</a>
                 <a href="https://docs.veloserve.io" class="nav-link">Docs</a>
@@ -75,15 +74,15 @@
         <div class="hero-content">
             <div class="badge">
                 <span class="badge-dot"></span>
-                v1.0.5 Released — Linux, macOS, Windows, cPanel
+                v1.0.6 Released — Linux, macOS, Windows, cPanel
             </div>
             <h1>
                 <span class="gradient-text">Embedded PHP</span><br>
                 Web Server
             </h1>
             <p class="hero-subtitle">
-                VeloServe is a high-performance web server written in <strong>Rust</strong> 
-                with PHP embedded directly via FFI. No PHP-FPM. No overhead. Just speed.
+                VeloServe is an open source web server written in <strong>Rust</strong>. 
+                It runs PHP without PHP-FPM and has a page cache built in.
             </p>
             
             <!-- Quick Install Box -->
@@ -100,18 +99,18 @@
             
             <div class="hero-stats">
                 <div class="stat">
-                    <span class="stat-value">10-100x</span>
-                    <span class="stat-label">Faster than CGI</span>
+                    <span class="stat-value">1 binary</span>
+                    <span class="stat-label">No PHP-FPM to manage</span>
                 </div>
                 <div class="stat-divider"></div>
                 <div class="stat">
-                    <span class="stat-value">~1ms</span>
-                    <span class="stat-label">PHP Latency</span>
+                    <span class="stat-value">HTTP/2</span>
+                    <span class="stat-label">And TLS 1.3</span>
                 </div>
                 <div class="stat-divider"></div>
                 <div class="stat">
-                    <span class="stat-value">2.6MB</span>
-                    <span class="stat-label">Binary Size</span>
+                    <span class="stat-value">MIT</span>
+                    <span class="stat-label">Free for any use</span>
                 </div>
             </div>
             <div class="hero-buttons">
@@ -170,7 +169,7 @@
                         <li>✓ Works everywhere</li>
                         <li>✓ Easy debugging</li>
                         <li>✓ All PHP extensions</li>
-                        <li>⚠️ ~50ms latency</li>
+                        <li>⚠️ New process per uncached page</li>
                     </ul>
                     <div class="mode-code">
                         <code>cargo build --release</code>
@@ -178,10 +177,10 @@
                 </div>
                 
                 <div class="mode-card featured">
-                    <div class="mode-badge">Fastest</div>
+                    <div class="mode-badge">In-process</div>
                     <div class="mode-icon">🚀</div>
                     <h3>SAPI Mode</h3>
-                    <p class="mode-tagline">Maximum Performance</p>
+                    <p class="mode-tagline">PHP Inside the Server</p>
                     <div class="mode-diagram">
                         <div class="diagram-box embedded">
                             VeloServe
@@ -189,8 +188,8 @@
                         </div>
                     </div>
                     <ul class="mode-features">
-                        <li>🚀 10-100x faster</li>
-                        <li>🚀 ~1ms latency</li>
+                        <li>🚀 No new process per request</li>
+                        <li>⚠️ One PHP request at a time</li>
                         <li>🚀 WordPress ready</li>
                         <li>🚀 Full session support</li>
                     </ul>
@@ -227,29 +226,29 @@
     <!-- Features Section -->
     <section id="features" class="features">
         <div class="container">
-            <h2 class="section-title">Built for Speed</h2>
+            <h2 class="section-title">Built for PHP Sites</h2>
             <p class="section-subtitle">Everything you need for modern PHP applications</p>
             
             <div class="features-grid">
                 <div class="feature-card">
                     <div class="feature-icon">🦀</div>
                     <h3>Written in Rust</h3>
-                    <p>Memory-safe, blazing fast, and reliable. Built on Tokio and Hyper for async I/O.</p>
+                    <p>Memory-safe, with async I/O built on Tokio and Hyper.</p>
                 </div>
                 <div class="feature-card">
                     <div class="feature-icon">🐘</div>
                     <h3>Embedded PHP</h3>
-                    <p>PHP runs inside VeloServe via FFI. No process spawning, no IPC overhead.</p>
+                    <p>PHP can run inside VeloServe via FFI, through php-cgi, or in a separate worker.</p>
                 </div>
                 <div class="feature-card">
                     <div class="feature-icon">📦</div>
                     <h3>WordPress Ready</h3>
-                    <p>Full WordPress and Magento 2 support with intelligent caching rules.</p>
+                    <p>Comes with a cache plugin for WordPress and an invalidation API for Magento 2.</p>
                 </div>
                 <div class="feature-card">
                     <div class="feature-icon">⚡</div>
-                    <h3>Multi-Layer Cache</h3>
-                    <p>Built-in page cache with tag/domain purge controls and automatic invalidation paths.</p>
+                    <h3>Built-in Page Cache</h3>
+                    <p>Pages are cached in memory and on disk or Redis, and purged by tag, domain or page.</p>
                 </div>
                 <div class="feature-card">
                     <div class="feature-icon">🧰</div>
@@ -259,7 +258,7 @@
                 <div class="feature-card">
                     <div class="feature-icon">🔒</div>
                     <h3>HTTP/2 & TLS</h3>
-                    <p>Modern protocols out of the box. HTTPS with automatic certificate handling.</p>
+                    <p>HTTPS with a certificate per domain. Use certbot or AutoSSL to get and renew them.</p>
                 </div>
                 <div class="feature-card">
                     <div class="feature-icon">🖥️</div>
@@ -268,52 +267,8 @@
                 </div>
                 <div class="feature-card">
                     <div class="feature-icon">☁️</div>
-                    <h3>Cloud Native</h3>
-                    <p>One-click deployment on Ona.com, GitHub Codespaces, and any container platform.</p>
-                </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- Performance Section -->
-    <section id="performance" class="performance">
-        <div class="container">
-            <h2 class="section-title">Performance That Matters</h2>
-            <p class="section-subtitle">Real benchmarks, real results</p>
-            
-            <div class="benchmark-table">
-                <div class="benchmark-header">
-                    <span>Server</span>
-                    <span>Requests/sec</span>
-                    <span>Latency</span>
-                    <span>Memory</span>
-                </div>
-                <div class="benchmark-row highlight">
-                    <span class="server-name">
-                        <span class="server-icon">⚡</span>
-                        VeloServe (SAPI)
-                    </span>
-                    <span class="value fast">~10,000</span>
-                    <span class="value fast">~1ms</span>
-                    <span class="value">Medium</span>
-                </div>
-                <div class="benchmark-row">
-                    <span class="server-name">VeloServe (CGI)</span>
-                    <span class="value">~500</span>
-                    <span class="value">~50ms</span>
-                    <span class="value">Low</span>
-                </div>
-                <div class="benchmark-row">
-                    <span class="server-name">Nginx + PHP-FPM</span>
-                    <span class="value">~2,000</span>
-                    <span class="value">~10ms</span>
-                    <span class="value">Medium</span>
-                </div>
-                <div class="benchmark-row">
-                    <span class="server-name">Apache + mod_php</span>
-                    <span class="value">~1,500</span>
-                    <span class="value">~15ms</span>
-                    <span class="value">High</span>
+                    <h3>Try It Online</h3>
+                    <p>Start a development environment on Ona.com or GitHub Codespaces with one click.</p>
                 </div>
             </div>
         </div>
@@ -326,7 +281,7 @@
             <p class="section-subtitle">Choose your installation method</p>
             
             <div class="install-tabs">
-                <button class="tab active" data-tab="sapi">SAPI Mode (Fastest)</button>
+                <button class="tab active" data-tab="sapi">SAPI Mode (Embedded)</button>
                 <button class="tab" data-tab="cgi">CGI Mode (Simple)</button>
                 <button class="tab" data-tab="cpanel">cPanel (Apache Swap)</button>
                 <button class="tab" data-tab="cloud">Cloud (One-Click)</button>
@@ -496,7 +451,7 @@ git clone https://github.com/veloserve/veloserve.git /tmp/veloserve-repo</code><
             </div>
             
             <div class="download-note">
-                <p><strong>🚀 PHP Embed build</strong> = 10-100x faster PHP execution (requires <code>libphp-embed</code>)</p>
+                <p><strong>🚀 PHP Embed build</strong> = PHP inside the server process (requires <code>libphp-embed</code>)</p>
                 <p><strong>Standard build</strong> = Works with any PHP installation via <code>php-cgi</code></p>
             </div>
         </div>
@@ -556,7 +511,7 @@ git clone https://github.com/veloserve/veloserve.git /tmp/veloserve-repo</code><
         <div class="container">
             <div class="cta-content">
                 <h2>Ready to Serve at Light Speed?</h2>
-                <p>Join developers who are shipping faster with VeloServe.</p>
+                <p>Install it with one command, or read the code on GitHub.</p>
                 <div class="cta-buttons">
                     <a href="https://github.com/veloserve/veloserve" class="btn btn-primary" target="_blank">
                         <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
@@ -628,14 +583,14 @@ git clone https://github.com/veloserve/veloserve.git /tmp/veloserve-repo</code><
             { text: '', type: 'blank', delay: 1500 },
             { text: '  ⚡ VeloServe Installer', type: 'output-blue', delay: 1800 },
             { text: '  → Detected platform: linux-x86_64', type: 'output', delay: 2200 },
-            { text: '  → Downloading VeloServe v1.0.5...', type: 'output', delay: 2600 },
+            { text: '  → Downloading VeloServe v1.0.6...', type: 'output', delay: 2600 },
             { text: '  → Installing to /usr/local/bin...', type: 'output', delay: 3200 },
             { text: '  ✓ VeloServe installed successfully!', type: 'success', delay: 3800 },
             { text: '', type: 'blank', delay: 4200 },
             { text: '# Start serving!', type: 'comment', delay: 4500 },
             { text: '$ veloserve start --root ./mysite', type: 'command', delay: 5000 },
             { text: '', type: 'blank', delay: 5800 },
-            { text: '⚡ VeloServe v1.0.5 starting...', type: 'output-accent', delay: 6100 },
+            { text: '⚡ VeloServe v1.0.6 starting...', type: 'output-accent', delay: 6100 },
             { text: '✓ PHP 8.3 ready', type: 'success', delay: 6500 },
             { text: '✓ Server listening on http://0.0.0.0:8080', type: 'success', delay: 6900 },
             { text: '✓ Ready to serve requests!', type: 'success', delay: 7300 },
