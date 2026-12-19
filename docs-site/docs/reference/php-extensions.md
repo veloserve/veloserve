@@ -78,7 +78,8 @@ php -i | grep -i "extension_dir"
 
 # Via phpinfo()
 echo '<?php phpinfo();' > /tmp/test.php
-veloserve start --root /tmp --listen 127.0.0.1:9999 &
+printf '[server]\nlisten = "127.0.0.1:9999"\n\n[[virtualhost]]\ndomain = "*"\nroot = "/tmp"\n' > /tmp/test.toml
+veloserve --config /tmp/test.toml &
 curl http://127.0.0.1:9999/test.php | grep -i redis
 ```
 

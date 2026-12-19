@@ -230,7 +230,7 @@ VeloServe sets all standard CGI environment variables:
 | `SERVER_PROTOCOL` | Protocol version | `HTTP/1.1` |
 | `HTTPS` | `on` when the request arrived on the HTTPS listener | `on` or `off` |
 | `GATEWAY_INTERFACE` | CGI version | `CGI/1.1` |
-| `SERVER_SOFTWARE` | Server name | `VeloServe/1.0.5` |
+| `SERVER_SOFTWARE` | Server name | `VeloServe/1.0.7` |
 | `REDIRECT_STATUS` | Required by PHP-CGI | `200` |
 
 ### Running behind a proxy or load balancer

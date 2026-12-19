@@ -12,7 +12,7 @@ VeloServe integrates deeply with cPanel/WHM as a **drop-in replacement for Apach
 | cPanel integration | Native | Plugin | Plugin |
 | Configuration | httpd.conf | Reads Apache conf | Converts Apache conf |
 | Per-domain SSL (SNI) | Yes | Yes | Yes |
-| HTTP/2 | Yes | Yes | Yes |
+| HTTP/2 | Yes | Yes | From 1.1.0 |
 | Page cache | Varnish add-on | Built-in (LSCache) | Built-in |
 | Auto-restart (chkservd) | Native | Yes | Yes |
 | Open source | Yes | No (paid) | Yes |

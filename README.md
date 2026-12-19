@@ -1,7 +1,7 @@
 # VeloServe Web Server
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.6-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.0.7-blue" alt="Version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/php-embedded-purple" alt="PHP">
@@ -13,6 +13,10 @@
 </p>
 
 A web server written in Rust, built as an alternative to LiteSpeed, Nginx and Apache. It runs PHP without PHP-FPM, has a page cache built in, and comes with a cache plugin for WordPress.
+
+> **Upgrade to 1.0.7.** Up to 1.0.6, anyone could read files outside the website's folder and use the control API without a token. Read the [changelog](https://docs.veloserve.io/changelog/) first: the API and the WordPress plugin now need a token.
+>
+> This page describes version 1.0.7. What only works in the next version is marked "from 1.1.0".
 
 ---
 
@@ -31,7 +35,15 @@ wget -qO- https://veloserve.io/install.sh | bash
 ```bash
 # Quick test
 mkdir -p /tmp/www && echo '<?php phpinfo();' > /tmp/www/index.php
-veloserve start --root /tmp/www --listen 0.0.0.0:8080
+cat > /tmp/www.toml <<'EOF'
+[server]
+listen = "127.0.0.1:8080"
+
+[[virtualhost]]
+domain = "*"
+root = "/tmp/www"
+EOF
+veloserve --config /tmp/www.toml
 
 # Visit http://localhost:8080
 ```
@@ -50,40 +62,40 @@ Don't want to compile? Download a pre-built binary for your platform:
 
 | Platform | Architecture | Download | Notes |
 |----------|--------------|----------|-------|
-| **Linux** | x86_64 | [veloserve-linux-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz) | Standard build (PHP-CGI) |
-| **Linux** | x86_64 | [veloserve-linux-x86_64-php-embed.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu-php-embed.tar.gz) | PHP embedded in the server |
-| **Linux** | ARM64 | [veloserve-linux-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-aarch64-unknown-linux-gnu.tar.gz) | Raspberry Pi, AWS Graviton |
-| **macOS** | Intel | [veloserve-macos-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-apple-darwin.tar.gz) | Intel Macs |
-| **macOS** | Apple Silicon | [veloserve-macos-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-aarch64-apple-darwin.tar.gz) | M1/M2/M3 Macs |
-| **Windows** | x86_64 | [veloserve-windows-x86_64.zip](https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-pc-windows-msvc.zip) | Windows 10/11 |
+| **Linux** | x86_64 | [veloserve-linux-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-unknown-linux-gnu.tar.gz) | Standard build (PHP-CGI) |
+| **Linux** | x86_64 | [veloserve-linux-x86_64-php-embed.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-unknown-linux-gnu-php-embed.tar.gz) | PHP embedded in the server |
+| **Linux** | ARM64 | [veloserve-linux-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-aarch64-unknown-linux-gnu.tar.gz) | Raspberry Pi, AWS Graviton |
+| **macOS** | Intel | [veloserve-macos-x86_64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-apple-darwin.tar.gz) | Intel Macs |
+| **macOS** | Apple Silicon | [veloserve-macos-arm64.tar.gz](https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-aarch64-apple-darwin.tar.gz) | M1/M2/M3 Macs |
+| **Windows** | x86_64 | [veloserve-windows-x86_64.zip](https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-pc-windows-msvc.zip) | Windows 10/11 |
 
 ### Quick Start by Platform
 
 **Linux / macOS:**
 ```bash
 # Download and extract (example for Linux x86_64)
-curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf veloserve-v1.0.7-x86_64-unknown-linux-gnu.tar.gz
 
 # Make executable and run
 chmod +x veloserve
 ./veloserve --help
 
-# Start serving a directory
-./veloserve start --root /var/www/html --listen 0.0.0.0:8080
+# Start with your configuration (see "Configuration" below)
+./veloserve --config veloserve.toml
 ```
 
 **Windows (PowerShell):**
 ```powershell
 # Download
-Invoke-WebRequest -Uri "https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-pc-windows-msvc.zip" -OutFile "veloserve.zip"
+Invoke-WebRequest -Uri "https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-pc-windows-msvc.zip" -OutFile "veloserve.zip"
 
 # Extract
 Expand-Archive -Path "veloserve.zip" -DestinationPath "."
 
 # Run
 .\veloserve.exe --help
-.\veloserve.exe start --root C:\www --listen 0.0.0.0:8080
+.\veloserve.exe --config veloserve.toml
 ```
 
 ### PHP Embed vs Standard Build
@@ -376,7 +388,7 @@ cargo build --release --features php-embed
 - Purge everything, or by tag, domain or path, through the [REST API](#rest-api)
 - Only anonymous `GET` requests for HTML pages are cached. Requests with a login, session or WooCommerce cookie, or with a query string, always reach PHP
 - `Set-Cookie`, `Cache-Control: private` and `no-store` keep a page out of the cache
-- Per virtual host: lifetime, excluded paths, and request headers to vary on
+- Per virtual host: lifetime and excluded paths; from 1.1.0 also request headers to vary on
 - Cache warming, on a schedule or on request
 
 ### 3. WordPress
@@ -398,13 +410,17 @@ exclude = ["/wp-admin/*", "/wp-login.php", "/cart/*", "/checkout/*", "/my-accoun
 
 ### 4. Server
 
-This list describes the current code; Unix sockets and configuration reload arrive with v1.1.0.
+- HTTP/1.1, and TLS 1.2 and 1.3 with a certificate per virtual host
+- Files outside the document root, hidden files and PHP source are not served
 
-- HTTP/1.1 and HTTP/2, TLS 1.2 and 1.3 with a certificate per virtual host
-- TCP and Unix sockets
+Finished, and coming with 1.1.0:
+
+- HTTP/2 and Unix sockets
 - Configuration reload without dropping connections
 - Limits for connections, request time and body size
 - Custom error pages
+- `veloserve stop`, `restart`, `status`, `cache purge` and `cache stats`
+- Images and downloads sent by PHP. In 1.0.7 these arrive damaged in CGI and socket mode
 
 Not built yet, and listed in the [roadmap](#️-development-roadmap): HTTP/3, automatic certificates, ESI, a Magento module, and request filtering (WAF).
 
@@ -417,7 +433,7 @@ Not built yet, and listed in the [roadmap](#️-development-roadmap): HTTP/3, au
 **Technology Stack:**
 - **Rust** - Memory safety, performance, async I/O
 - **Tokio** - Async runtime
-- **Hyper** - HTTP/1.1 and HTTP/2 support
+- **Hyper** - HTTP
 - **rustls** - TLS implementation
 
 ### PHP Integration
@@ -466,7 +482,7 @@ VeloServe → libphp in the same process (SAPI mode)
 **Cache Storage:**
 - Memory: hash map, the least recently used pages are removed first
 - Second layer: files on disk, or Redis (large pages are compressed there)
-- Cache key: host, path, scheme, and the request headers in `vary`
+- Cache key: host and path
 
 ---
 
@@ -479,7 +495,6 @@ VeloServe uses TOML for configuration:
 listen = "0.0.0.0:80"
 listen_ssl = "0.0.0.0:443"
 workers = "auto"  # CPU count
-max_connections = 10000
 
 [php]
 version = "8.2"
@@ -499,7 +514,6 @@ warm_max_concurrency = 4
 [ssl]
 cert = "/etc/veloserve/ssl/cert.pem"
 key = "/etc/veloserve/ssl/key.pem"
-protocols = ["TLSv1.2", "TLSv1.3"]
 
 [[virtualhost]]
 domain = "example.com"
@@ -509,7 +523,6 @@ platform = "wordpress"
 [virtualhost.cache]
 enable = true
 ttl = 7200
-vary = ["Accept-Encoding", "Cookie"]
 ```
 
 ---
@@ -529,7 +542,8 @@ make bench-http
 
 1. **Requests**
    - Paths and symlinks cannot leave the virtual host's document root
-   - Limits for connections, request time and body size
+   - Hidden files and PHP source are not served
+   - No limits for connections, request time and body size before 1.1.0: set them in a proxy in front
    - The control API needs a token
 
 2. **TLS**
@@ -588,33 +602,27 @@ GET  /api/v1/workers
 GET  /api/v1/metrics
 ```
 
-To reload the configuration, use `veloserve config reload` or send `SIGHUP`.
+To apply a changed configuration, restart the server. Do not send `SIGHUP`: it stops version 1.0.7.
 
 Page-cache responses include `X-Cache: HIT` or `X-Cache: MISS`. By default, only anonymous `GET/HEAD` HTML responses are cached, while requests with auth/session cookies or query strings are bypassed.
 
 ### CLI Tool
 
 ```bash
-# Cache operations (need a token: --api-token or VELOSERVE_API_TOKEN)
-veloserve cache purge --all
-veloserve cache purge --domain=example.com
-veloserve cache purge --tag=product_123
-veloserve cache stats
+# Cache warming (needs a token: --api-token or VELOSERVE_API_TOKEN)
 veloserve cache warm --url=https://example.com/ --url=https://example.com/shop
 veloserve cache warm --urls=warm-targets.txt --api=http://127.0.0.1:8080
 veloserve cache warm --deterministic --api=http://127.0.0.1:8080
 
 # Configuration
 veloserve config validate
-veloserve config reload
 veloserve config test
 
-# Service management
-veloserve start
-veloserve stop
-veloserve restart
-veloserve status
+# Start in the foreground
+veloserve --config veloserve.toml
 ```
+
+In 1.0.7, `cache purge` and `cache stats` do not reach the server; use the REST API. Stop and restart with systemd.
 
 ---
 
@@ -665,6 +673,7 @@ See **[docs/PHP_EXTENSIONS.md](docs/PHP_EXTENSIONS.md)** for:
 # Clone the repository
 git clone https://github.com/veloserve/veloserve.git
 cd veloserve
+git checkout v1.0.7
 
 # Build release binary
 cargo build --release
@@ -678,7 +687,8 @@ sudo cp target/release/veloserve /usr/local/bin/
 ## 🗺️ Development Roadmap
 
 ### Phase 1: MVP ✅
-- [x] Core HTTP server (HTTP/1.1, HTTP/2)
+- [x] Core HTTP server (HTTP/1.1)
+- [x] HTTP/2 (from 1.1.0)
 - [x] Integrated PHP support (CGI mode)
 - [x] PHP embed SAPI mode
 - [x] WordPress full support (login, dashboard, sessions)
@@ -697,8 +707,8 @@ sudo cp target/release/veloserve /usr/local/bin/
 
 ### Phase 3: Production Ready
 - [x] REST API
-- [x] Configuration reload
-- [x] Unix domain sockets
+- [x] Configuration reload (from 1.1.0)
+- [x] Unix domain sockets (from 1.1.0)
 - [x] Basic metrics
 - [ ] Automatic certificates (Let's Encrypt) and OCSP stapling
 - [ ] Request filtering (WAF) and per-IP rate limiting

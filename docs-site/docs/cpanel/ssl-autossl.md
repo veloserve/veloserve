@@ -160,7 +160,7 @@ Re-import from Apache if needed:
 
 ```bash
 ./import-apache-and-swap.sh --config-only
-systemctl reload veloserve
+systemctl restart veloserve
 ```
 
 ## Next Steps

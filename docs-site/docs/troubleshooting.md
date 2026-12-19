@@ -38,7 +38,7 @@ systemctl start veloserve
 
 ```bash
 # Test config
-veloserve config test --config /etc/veloserve/veloserve.toml
+veloserve --config /etc/veloserve/veloserve.toml config test
 
 # Check file exists
 ls -la /etc/veloserve/veloserve.toml
@@ -204,10 +204,10 @@ journalctl -u veloserve -f
 tail -f /var/log/veloserve/php_errors.log
 
 # Cache stats
-veloserve cache stats
+curl -H "Authorization: Bearer $VELOSERVE_API_TOKEN" http://127.0.0.1:8080/api/v1/cache/stats
 
 # Config validation
-veloserve config test --config /etc/veloserve/veloserve.toml
+veloserve --config /etc/veloserve/veloserve.toml config test
 
 # PHP version
 php-cgi -v

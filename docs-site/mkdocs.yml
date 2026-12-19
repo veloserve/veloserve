@@ -106,6 +106,7 @@ nav:
     - Environment Variables: reference/environment-variables.md
     - PHP Extensions: reference/php-extensions.md
   - Troubleshooting: troubleshooting.md
+  - Changelog: changelog.md
 
 extra:
   social:

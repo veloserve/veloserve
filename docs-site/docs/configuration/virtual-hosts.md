@@ -55,11 +55,11 @@ exclude = ["/wp-admin/*", "/wp-login.php", "/cart/*"]
 enable = true
 ttl = 3600
 exclude = ["/wp-admin/*", "/wp-login.php"]
-vary = ["Accept-Encoding"]
 ```
 
-Requests with a login, session or WooCommerce cookie are never cached. `vary`
-keeps a separate copy for each value of the request headers it names.
+Requests with a login, session or WooCommerce cookie are never cached. From
+1.1.0, `vary` keeps a separate copy for each value of the request headers it names;
+1.0.7 ignores it.
 
 ## Several Names for One Site
 

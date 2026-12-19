@@ -14,9 +14,6 @@ after a change: the result depends mostly on the application.
 ```toml
 [server]
 workers = "auto"           # Uses all CPU cores
-max_connections = 10000    # Increase for high-traffic sites
-keepalive_timeout = 75     # Keep connections alive
-request_timeout = 60       # Prevent slow clients from blocking
 ```
 
 ### Worker Count
@@ -72,7 +69,7 @@ default_ttl = 3600
 Monitor your cache performance:
 
 ```bash
-veloserve cache stats
+curl -H "Authorization: Bearer $VELOSERVE_API_TOKEN" http://127.0.0.1:8080/api/v1/cache/stats
 ```
 
 Aim for a hit rate above 90%. If lower:

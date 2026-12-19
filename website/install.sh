@@ -272,7 +272,7 @@ main() {
         echo -e "${BLUE}→ Fetching latest version...${NC}"
         version=$(get_latest_version)
         if [ -z "${version}" ]; then
-            version="v1.0.6"  # Fallback
+            version="v1.0.7"  # Fallback
         fi
     else
         version="${VERSION}"
@@ -299,7 +299,8 @@ main() {
         echo ""
         echo -e "${BLUE}Or create a simple test:${NC}"
         echo "  mkdir -p /tmp/www && echo '<?php phpinfo();' > /tmp/www/index.php"
-        echo "  veloserve start --root /tmp/www --listen 0.0.0.0:8080"
+        echo "  printf '[server]\\nlisten = \"127.0.0.1:8080\"\\n[[virtualhost]]\\ndomain = \"*\"\\nroot = \"/tmp/www\"\\n' > /tmp/www.toml"
+        echo "  veloserve --config /tmp/www.toml"
         echo ""
         echo -e "${BLUE}Documentation:${NC} https://veloserve.io"
         echo -e "${BLUE}GitHub:${NC} https://github.com/veloserve/veloserve"

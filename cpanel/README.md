@@ -132,7 +132,7 @@ ssl_certificate_key = "/var/cpanel/ssl/installed/keys/example_com.key"
   virtualhost domain.
 - When cPanel issues or renews an SSL certificate (AutoSSL / Let's Encrypt), the
   cert files on disk are updated. Re-run `import-apache-and-swap.sh --config-only`
-  to pick up new domains, or `systemctl reload veloserve` if only certs changed.
+  to pick up new domains, or `systemctl restart veloserve` if only certs changed.
 
 #### Example Main Configuration
 
@@ -305,7 +305,7 @@ journalctl -u veloserve -f
 tail -f /var/log/veloserve/error.log
 
 # Test configuration
-veloserve config test --config /etc/veloserve/veloserve.toml
+veloserve --config /etc/veloserve/veloserve.toml config test
 ```
 
 ### Check PHP Workers

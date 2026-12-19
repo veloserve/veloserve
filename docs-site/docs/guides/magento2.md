@@ -27,7 +27,6 @@ sudo dnf install php-cgi php-bcmath php-curl php-gd php-intl php-mbstring \
 [server]
 listen = "0.0.0.0:80"
 workers = "auto"
-max_body_size = "100M"
 
 [php]
 enable = true
