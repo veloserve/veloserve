@@ -1,0 +1,13 @@
+Alpine 3.24: argon2-libs-20190702-r5
+Alpine 3.24: libedit-20260508.3.1-r1
+Alpine 3.24: libncursesw-6.6_p20260516-r0
+Alpine 3.24: libxml2-2.13.9-r5
+Alpine 3.24: musl-1.2.6-r3
+Alpine 3.24: ncurses-terminfo-base-6.6_p20260516-r0
+Alpine 3.24: pcre2-10.49-r0
+Alpine 3.24: php84-cgi-8.4.28-r0
+Alpine 3.24: php84-common-8.4.28-r0
+Alpine 3.24: xz-libs-5.8.5-r0
+Alpine 3.24: zlib-1.4-r0
+Debian 13: libc6_2.41-12+deb13u6
+Debian 13: libgcc-s1_14.2.0-19

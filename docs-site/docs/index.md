@@ -10,6 +10,14 @@ VeloServe can run as a standalone server in CGI or SAPI mode, or as a **drop-in 
 
 <div class="grid cards" markdown>
 
+-   :material-play-circle:{ .lg .middle } **Try It in Your Browser**
+
+    ---
+
+    Run VeloServe with PHP in a browser tab. No account, nothing to install.
+
+    [:octicons-arrow-right-24: Start the demo](https://veloserve.io/demo)
+
 -   :material-lightning-bolt:{ .lg .middle } **Quick Start**
 
     ---

@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://veloserve.io/demo"><img src="https://img.shields.io/badge/Try%20it-in%20your%20browser-c2410c" alt="Try it in your browser"></a>
   <a href="https://github.com/codespaces/new?hide_repo_select=true&ref=main&repo=veloserve/veloserve"><img src="https://img.shields.io/badge/Open%20in-GitHub%20Codespaces-blue?logo=github" alt="Open in Codespaces"></a>
   <a href="https://ona.com/#https://github.com/veloserve/veloserve"><img src="https://img.shields.io/badge/Open%20in-Ona-ff6b35?logo=cloud" alt="Open in Ona"></a>
 </p>
@@ -17,6 +18,14 @@ A web server written in Rust, built as an alternative to LiteSpeed, Nginx and Ap
 > **Upgrade to 1.0.7.** Up to 1.0.6, anyone could read files outside the website's folder and use the control API without a token. Read the [changelog](https://docs.veloserve.io/changelog/) first: the API and the WordPress plugin now need a token.
 >
 > This page describes version 1.0.7. What only works in the next version is marked "from 1.1.0".
+
+---
+
+## 🧪 Try It in Your Browser
+
+**[veloserve.io/demo](https://veloserve.io/demo)** runs VeloServe with PHP in a browser tab, on a small Linux system that [unkernel](https://github.com/pithings/unkernel) starts there. You need no account and install nothing.
+
+See the page cache work, edit a PHP page, and use a root terminal. The first start downloads about 17 MB and needs a current Chrome, Edge, Firefox or Safari. Do not measure speed there: everything is much slower than on a real server.
 
 ---
 

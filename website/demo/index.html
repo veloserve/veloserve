@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Try VeloServe in your browser</title>
+    <meta name="description" content="Run the real VeloServe with PHP in a browser tab. Nothing to install, no account, no server.">
+    <meta property="og:title" content="Try VeloServe in your browser">
+    <meta property="og:description" content="The real web server with PHP, running in a browser tab. Nothing to install.">
+    <meta property="og:url" content="https://veloserve.io/demo">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="icon" href="/logo.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/demo/files/xterm-6.0.0.css">
+    <style>
+        :root { --bg: #fff; --card: #f8f9fa; --line: #dcdfe3; --text: #1a1a1a; --soft: #55595f; --accent: #c2410c; --ok: #15803d; }
+        @media (prefers-color-scheme: dark) { :root { --bg: #0a0a0b; --card: #141416; --line: #2e2e33; --text: #fafafa; --soft: #a8a8b0; --accent: #fb923c; --ok: #4ade80; } }
+        * { box-sizing: border-box; margin: 0; }
+        [hidden] { display: none !important; }
+        body { font: 16px/1.5 Outfit, system-ui, sans-serif; background: var(--bg); color: var(--text); }
+        a { color: var(--accent); }
+        header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+        header img { width: 32px; height: 32px; }
+        header a.home { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; text-decoration: none; color: inherit; }
+        header nav { margin-left: auto; display: flex; gap: 18px; }
+        main { max-width: 1400px; margin: 0 auto; padding: 24px 20px 40px; }
+        button { font: 600 15px/1.2 Outfit, system-ui, sans-serif; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+        button:hover:not(:disabled) { border-color: var(--accent); }
+        button:disabled { opacity: .5; cursor: default; }
+        button.primary { background: #c2410c; border-color: #c2410c; color: #fff; }
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+        #start { max-width: 640px; margin: 8vh auto 0; text-align: center; }
+        #start h1 { font-size: clamp(30px, 5vw, 44px); line-height: 1.15; margin-bottom: 14px; }
+        #start p { color: var(--soft); margin-bottom: 20px; }
+        #start button { font-size: 18px; padding: 14px 26px; }
+        #start small { display: block; margin-top: 14px; color: var(--soft); }
+        progress { width: 100%; height: 10px; accent-color: #c2410c; }
+        .error { border: 1px solid var(--accent); border-radius: 8px; padding: 14px; text-align: left; }
+
+        #demo { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+        .tries { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .tries strong { margin-right: 4px; }
+        .result { grid-column: 1 / -1; padding: 12px 16px; border-left: 4px solid var(--accent); background: var(--card); min-height: 50px; }
+        .pane { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; height: 520px; }
+        .bar { display: flex; gap: 8px; align-items: center; padding: 8px; background: var(--card); border-bottom: 1px solid var(--line); }
+        .bar button { padding: 7px 11px; font-size: 14px; }
+        .bar form { display: flex; flex: 1; gap: 8px; min-width: 0; }
+        .bar label { flex: 1; display: flex; min-width: 0; align-items: center; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; font: 14px "JetBrains Mono", monospace; color: var(--soft); }
+        .bar input { flex: 1; min-width: 0; border: 0; background: none; color: var(--text); font: inherit; padding: 7px 0; outline-offset: 4px; }
+        .facts { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 6px 12px; font: 13px "JetBrains Mono", monospace; color: var(--soft); border-bottom: 1px solid var(--line); }
+        .facts b { color: var(--text); }
+        .facts b.hit { color: var(--ok); }
+        iframe { flex: 1; border: 0; background: #fff; }
+        .tabs button[aria-selected=true] { border-color: var(--accent); color: var(--accent); }
+        .tabs span { margin-left: auto; font-size: 13px; color: var(--soft); }
+        #terminal { flex: 1; background: #111113; padding: 8px 0 0 8px; min-height: 0; overflow: hidden; }
+        #editor { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+        #editor textarea { flex: 1; border: 0; padding: 12px; resize: none; background: #111113; color: #e4e4e7; font: 13px/1.5 "JetBrains Mono", monospace; tab-size: 4; }
+        .about { margin-top: 24px; color: var(--soft); font-size: 15px; max-width: 900px; }
+        .about p { margin-bottom: 8px; }
+        @media (max-width: 900px) { #demo { grid-template-columns: minmax(0, 1fr); } .pane { height: 440px; } }
+    </style>
+</head>
+<body>
+    <header>
+        <a class="home" href="/"><img src="/logo.svg" alt="">VeloServe</a>
+        <nav><a href="/#install">Install</a><a href="https://docs.veloserve.io">Docs</a><a href="https://github.com/veloserve/veloserve">GitHub</a></nav>
+    </header>
+    <main>
+        <section id="start">
+            <h1>Try VeloServe in this tab</h1>
+            <p>This starts the real VeloServe <span class="version"></span> with PHP on a small Linux computer inside your browser. No account and nothing to install. What you do here stays in this tab.</p>
+            <button class="primary" id="go">Start VeloServe</button>
+            <div id="loading" hidden><progress id="bar" max="1" aria-labelledby="stage"></progress><p id="stage" role="status"></p></div>
+            <div id="problem" class="error" role="alert" hidden></div>
+            <small id="size">The first start downloads about <span class="megabytes">20</span> MB.</small>
+        </section>
+
+        <section id="demo" hidden>
+            <div class="tries">
+                <strong>Try this:</strong>
+                <button data-try="again">Load the page again</button>
+                <button data-try="purge">Empty the cache</button>
+                <button data-try="secret">Ask for the .env file</button>
+                <button data-try="api">Use the API without a token</button>
+                <button data-try="edit">Change the PHP code</button>
+            </div>
+            <div class="result" id="result" role="status"></div>
+            <div class="pane">
+                <div class="bar">
+                    <form id="address"><label>http://localhost<input id="path" value="/" aria-label="Address" autocomplete="off" spellcheck="false"></label><button>Load</button></form>
+                </div>
+                <div class="facts" id="facts"></div>
+                <iframe id="view" title="The website served by VeloServe" sandbox="allow-scripts allow-forms"></iframe>
+            </div>
+            <div class="pane">
+                <div class="bar tabs" role="tablist">
+                    <button role="tab" id="tab-terminal" aria-controls="terminal" aria-selected="true">Terminal</button>
+                    <button role="tab" id="tab-editor" aria-controls="editor" aria-selected="false">index.php</button>
+                    <span>Linux, as root</span>
+                </div>
+                <div id="terminal" role="tabpanel" aria-labelledby="tab-terminal"></div>
+                <div id="editor" role="tabpanel" aria-labelledby="tab-editor" hidden>
+                    <div class="bar"><button class="primary" id="save">Save and load</button></div>
+                    <textarea id="code" aria-label="Code of index.php" spellcheck="false"></textarea>
+                </div>
+            </div>
+        </section>
+
+        <section class="about" id="about" hidden>
+            <p><strong>How fast is it really?</strong> Faster than here. Your browser translates every instruction, so do not use this page to measure speed.</p>
+            <p><strong>Like it?</strong> <a href="/#install">Install VeloServe</a> on your own server. Reloading this page starts over with a clean system.</p>
+            <p>Linux runs here thanks to <a href="https://github.com/pithings/unkernel">unkernel</a>, with files from Alpine Linux and Debian. <a href="/demo/licenses.txt">Licenses and source code</a>.</p>
+        </section>
+        <noscript><p class="error">This page needs JavaScript.</p></noscript>
+    </main>
+    <script src="/demo/files/xterm-6.0.0.js" defer></script>
+    <script src="/demo/files/addon-fit-0.11.0.js" defer></script>
+    <script type="module" src="/demo/demo.mjs"></script>
+</body>
+</html>
