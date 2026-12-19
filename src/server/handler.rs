@@ -5,7 +5,7 @@
 
 use crate::cache::{
     build_page_cache_key, build_page_cache_key_scoped, build_page_cache_key_with_vary,
-    CacheManager, CachedResponse,
+    CacheManager, CachedResponse, PageOrigin,
 };
 use crate::config::Config;
 use crate::php::sapi::PhpResponse;
@@ -71,6 +71,7 @@ struct CacheContext {
     ttl: Duration,
     /// Request headers that are part of `key`, in lowercase.
     vary: Vec<String>,
+    origin: PageOrigin,
 }
 
 /// Marks a response VeloServe generated itself, so a virtual host's custom
@@ -304,12 +305,19 @@ impl RequestHandler {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
 
-        let cache_context = self.cache_context(&req, &path, vhost);
+        let mut cache_context = self.cache_context(&req, &path, vhost);
         if let Some(context) = &cache_context {
             if let Some(cached) = self.cache.get_with_metadata(&context.key).await {
                 return self.cached_response(&method, &cached);
             }
         }
+        // Remembers the file a page comes from, so that the cache notices changes.
+        let mut made_from = |file: &Path, mut preferred: Vec<PathBuf>| {
+            if let Some(context) = &mut cache_context {
+                preferred.retain(|path| !path.exists());
+                context.origin = context.origin.from_files(file, preferred);
+            }
+        };
 
         // Get index files from vhost config or use defaults
         let index_files = vhost.map(|v| v.index.clone()).unwrap_or_else(|| {
@@ -370,6 +378,7 @@ impl RequestHandler {
                     .finalize_response(response, cache_context.as_ref(), &method)
                     .await;
             }
+            made_from(&file_path, Vec::new());
             if self.is_php_file(&file_path) {
                 // PHP file - execute it
                 let response = self
@@ -389,12 +398,17 @@ impl RequestHandler {
 
         // Step 2: If directory, try index files (like DirectoryIndex in Apache)
         if !hidden && file_path.is_dir() {
-            for index in &index_files {
+            for (position, index) in index_files.iter().enumerate() {
                 let index_path = file_path.join(index);
                 // The directory passed the containment check, but the index
                 // file inside it can still be a symlink pointing out of the
                 // document root.
                 if index_path.is_file() && is_within_doc_root(doc_root, &index_path) {
+                    let earlier = index_files[..position].iter();
+                    made_from(
+                        &index_path,
+                        earlier.map(|name| file_path.join(name)).collect(),
+                    );
                     let index_uri = format!("{}/{}", path.trim_end_matches('/'), index);
 
                     if self.is_php_file(&index_path) {
@@ -427,6 +441,7 @@ impl RequestHandler {
             self.resolve_php_path_info(doc_root, &path)
         };
         if let Some(php_info) = path_info {
+            made_from(&php_info.script_filename, Vec::new());
             let response = self
                 .execute_php(
                     req_parts,
@@ -448,6 +463,8 @@ impl RequestHandler {
             // Try /index.php with the original URI as PATH_INFO
             let front_controller = doc_root.join("index.php");
             if front_controller.is_file() && is_within_doc_root(doc_root, &front_controller) {
+                let requested = if hidden { None } else { Some(file_path) };
+                made_from(&front_controller, requested.into_iter().collect());
                 debug!(
                     "Using front controller pattern: index.php with PATH_INFO={}",
                     path
@@ -1510,6 +1527,7 @@ impl RequestHandler {
                         .collect()
                 })
                 .unwrap_or_default(),
+            origin: PageOrigin::starting_now(),
         })
     }
 
@@ -1664,6 +1682,7 @@ impl RequestHandler {
                     format!("path:{}{}", context.domain, context.path),
                 ],
                 context.ttl,
+                context.origin.clone(),
             )
             .await;
 

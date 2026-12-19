@@ -120,6 +120,19 @@ The `exclude` list supports exact matches and prefix rules with `*`.
 - A cached page keeps only its `Content-Type`. Other headers the application set are
   missing on a hit. From 1.1.0 they are kept
 
+## When files change
+
+From 1.1.0, VeloServe makes a page again as soon as its own file changed, for
+example `index.html`, or `contact.php` for `/contact.php`. It does not matter
+whether you changed it in VeloPanel, over SFTP or with `git pull`. A deleted file,
+or a new `index.php` next to `index.html`, also counts.
+
+VeloServe cannot see which other files a PHP script includes, or what it reads from
+a database. Purge the site after changing those, for example a WordPress theme file.
+
+In 1.0.7, a page stays in the cache until its TTL ends, whatever changed. Purge the
+site after every change.
+
 ## Cache Management API
 
 Every route below requires `Authorization: Bearer <token>`, where the token comes

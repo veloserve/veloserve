@@ -23,6 +23,90 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
+/// When a page was made and from which files, to notice that it is outdated.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageOrigin {
+    /// Start of the request, in milliseconds since 1970. Not the end, so that a
+    /// file changed while the page was being made counts as changed.
+    made_at: u64,
+    /// The file the page came from. `None` for entries that no file belongs to.
+    file: Option<PathBuf>,
+    /// Files that would have been used instead, had they existed.
+    preferred: Vec<PathBuf>,
+}
+
+impl PageOrigin {
+    pub fn starting_now() -> Self {
+        Self {
+            made_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            ..Self::default()
+        }
+    }
+
+    pub fn from_files(&self, file: &Path, preferred: Vec<PathBuf>) -> Self {
+        Self {
+            made_at: self.made_at,
+            file: Some(file.to_path_buf()),
+            preferred,
+        }
+    }
+
+    /// Whether the same request could give another page now. Only looks at the
+    /// files above, not at what a PHP script includes or reads from a database.
+    fn is_outdated(&self) -> bool {
+        let Some(file) = &self.file else {
+            return false;
+        };
+        changed_at(file).is_none_or(|changed| changed >= self.made_at)
+            || self.preferred.iter().any(|path| path.exists())
+    }
+
+    fn memory_size(&self) -> usize {
+        self.file
+            .iter()
+            .chain(&self.preferred)
+            .map(|path| path.as_os_str().len() + std::mem::size_of::<PathBuf>())
+            .sum()
+    }
+}
+
+/// The latest moment the file can have changed, in milliseconds since 1970.
+/// `None` if it is gone.
+///
+/// On Unix this is the time of the last change of any kind. Unlike the
+/// modification time, tools that copy or unpack files cannot set it to the past.
+fn changed_at(path: &Path) -> Option<u64> {
+    /// The kernel's clock for files lags behind by up to a timer tick.
+    const CLOCK_LAG_MILLIS: u64 = 20;
+
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        Duration::new(
+            u64::try_from(metadata.ctime()).unwrap_or(0),
+            u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
+        )
+    };
+    #[cfg(not(unix))]
+    let changed = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+
+    // Some file systems store whole seconds only.
+    let uncertainty = if changed.subsec_nanos() == 0 {
+        1000
+    } else {
+        CLOCK_LAG_MILLIS
+    };
+    Some(changed.as_millis() as u64 + uncertainty)
+}
+
 #[derive(Clone)]
 struct CacheEntry {
     data: Vec<u8>,
@@ -34,6 +118,7 @@ struct CacheEntry {
     created_at_epoch_secs: u64,
     ttl: Duration,
     stale_after: Duration,
+    origin: PageOrigin,
 }
 
 impl CacheEntry {
@@ -44,6 +129,7 @@ impl CacheEntry {
         tags: Vec<String>,
         ttl: Duration,
         stale_after: Duration,
+        origin: PageOrigin,
     ) -> Self {
         Self {
             data,
@@ -53,6 +139,7 @@ impl CacheEntry {
             created_at_epoch_secs: now_epoch_secs(),
             ttl,
             stale_after,
+            origin,
         }
     }
 
@@ -65,6 +152,7 @@ impl CacheEntry {
             created_at_epoch_secs: persisted.created_at_epoch_secs,
             ttl: Duration::from_secs(persisted.ttl_seconds),
             stale_after: Duration::from_secs(persisted.stale_after_seconds),
+            origin: persisted.origin,
         }
     }
 
@@ -78,6 +166,7 @@ impl CacheEntry {
             ttl_seconds: self.ttl.as_secs(),
             stale_after_seconds: self.stale_after.as_secs(),
             headers: self.headers.clone(),
+            origin: self.origin.clone(),
         }
     }
 
@@ -118,6 +207,7 @@ impl CacheEntry {
             + 2 * key.len()
             + headers
             + tags
+            + self.origin.memory_size()
             + ENTRY_OVERHEAD) as u64
     }
 }
@@ -172,11 +262,11 @@ struct CacheStats {
     size_bytes: AtomicU64,
 }
 
-const REDIS_ENTRY_VERSION: u8 = 3;
+const REDIS_ENTRY_VERSION: u8 = 4;
 
 /// Start of every disk cache file. Files of older releases have a different
 /// encoding; without this they could be misread instead of ignored.
-const DISK_ENTRY_MAGIC: &[u8] = b"VSC2";
+const DISK_ENTRY_MAGIC: &[u8] = b"VSC3";
 
 const REDIS_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
 const REDIS_RETRY_ATTEMPTS: u32 = 2;
@@ -195,6 +285,7 @@ struct RedisPersistedEntry {
     /// Appended last for the same reason as `PersistedEntry::headers`: a v1
     /// payload ends after `data` and fails here instead of mis-parsing.
     headers: Vec<(String, String)>,
+    origin: PageOrigin,
 }
 
 /// L2 layers are synchronous by design (`std::fs` on disk, the blocking redis
@@ -223,6 +314,7 @@ struct PersistedEntry {
     /// an older build runs out of bytes here and is rejected as a miss rather
     /// than being mis-parsed into a different field.
     headers: Vec<(String, String)>,
+    origin: PageOrigin,
 }
 
 /// Number of independent locks guarding the disk cache directory.
@@ -457,6 +549,7 @@ impl RedisCacheLayer {
             compressed,
             data,
             headers: entry.headers.clone(),
+            origin: entry.origin.clone(),
         };
 
         postcard::to_stdvec(&persisted)
@@ -486,6 +579,7 @@ impl RedisCacheLayer {
             created_at_epoch_secs: persisted.created_at_epoch_secs,
             ttl: Duration::from_secs(persisted.ttl_seconds),
             stale_after: Duration::from_secs(persisted.stale_after_seconds),
+            origin: persisted.origin,
         })
     }
 
@@ -724,7 +818,7 @@ impl CacheManager {
                     drop(entry);
                     self.remove_l1(&key);
                     self.stats.l1.misses.fetch_add(1, Ordering::Relaxed);
-                } else if entry.is_stale() {
+                } else if entry.is_stale() || entry.origin.is_outdated() {
                     drop(entry);
                     self.remove_l1(&key);
                     self.stats.l1.stale.fetch_add(1, Ordering::Relaxed);
@@ -756,7 +850,7 @@ impl CacheManager {
                     let _ = layer.remove(&lookup_key);
                     L2Lookup::Expired
                 }
-                Some(entry) if entry.is_stale() => {
+                Some(entry) if entry.is_stale() || entry.origin.is_outdated() => {
                     let _ = layer.remove(&lookup_key);
                     L2Lookup::Stale
                 }
@@ -814,11 +908,20 @@ impl CacheManager {
         }
 
         let ttl = Duration::from_secs(self.config.default_ttl);
-        self.set_with_ttl(key, data, content_type, Vec::new(), tags, ttl)
-            .await;
+        self.set_with_ttl(
+            key,
+            data,
+            content_type,
+            Vec::new(),
+            tags,
+            ttl,
+            PageOrigin::default(),
+        )
+        .await;
     }
 
     /// Store an entry with custom ttl and default stale policy.
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_with_ttl(
         &self,
         key: &str,
@@ -827,6 +930,7 @@ impl CacheManager {
         headers: Vec<(String, String)>,
         tags: Vec<String>,
         ttl: Duration,
+        origin: PageOrigin,
     ) {
         self.set_with_lifetime(
             key,
@@ -835,6 +939,7 @@ impl CacheManager {
             headers,
             tags,
             CacheLifetime::from_ttl(ttl),
+            origin,
         )
         .await;
     }
@@ -843,6 +948,7 @@ impl CacheManager {
     ///
     /// `headers` are replayed verbatim on every hit, so the caller must have
     /// already stripped hop-by-hop and per-response headers from them.
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_with_lifetime(
         &self,
         key: &str,
@@ -851,6 +957,7 @@ impl CacheManager {
         headers: Vec<(String, String)>,
         tags: Vec<String>,
         lifetime: CacheLifetime,
+        origin: PageOrigin,
     ) {
         if !self.config.enable {
             return;
@@ -864,6 +971,7 @@ impl CacheManager {
             tags,
             lifetime.ttl,
             lifetime.stale_after,
+            origin,
         );
 
         // Captured before `entry` is handed to the blocking pool below, so the
@@ -1577,6 +1685,7 @@ mod tests {
             vec!["domain:example.test".to_string()],
             Duration::from_secs(300),
             Duration::from_secs(120),
+            PageOrigin::starting_now().from_files(Path::new("/www/b"), vec!["/www/a".into()]),
         );
 
         let encoded = RedisCacheLayer::serialize_entry(&entry).unwrap();
@@ -1588,6 +1697,7 @@ mod tests {
         assert_eq!(decoded.tags, entry.tags);
         assert_eq!(decoded.ttl, entry.ttl);
         assert_eq!(decoded.stale_after, entry.stale_after);
+        assert_eq!(decoded.origin, entry.origin);
     }
 
     #[test]
@@ -1601,6 +1711,7 @@ mod tests {
             vec![],
             Duration::from_secs(300),
             Duration::from_secs(300),
+            PageOrigin::default(),
         );
         layer.set("page", &entry).unwrap();
         assert!(layer.get("page").is_some());
@@ -1703,6 +1814,7 @@ mod tests {
                 headers.clone(),
                 vec![],
                 Duration::from_secs(300),
+                PageOrigin::default(),
             )
             .await;
 
@@ -1743,6 +1855,7 @@ mod tests {
                 vec![],
                 vec![],
                 CacheLifetime::new(Duration::from_secs(10), Duration::from_secs(1)),
+                PageOrigin::default(),
             )
             .await;
 

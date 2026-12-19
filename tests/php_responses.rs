@@ -243,6 +243,9 @@ async fn a_page_is_cached_only_when_every_visitor_may_get_it() -> Result<()> {
     server.write_script("language.php", page("Vary: Accept-Language\r\n").as_bytes())?;
     server.write_script("gzip.php", page("Content-Encoding: gzip\r\n").as_bytes())?;
 
+    // A page is not served from the cache in the moment its file changed.
+    sleep(Duration::from_millis(60)).await;
+
     server.get("/plain.php").await?;
     let (_, headers, _) = server.get("/plain.php").await?;
     assert_eq!(headers["x-cache"], "HIT");

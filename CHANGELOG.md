@@ -8,6 +8,11 @@
 
 ### VeloServe server
 
+- **An edited page shows at once.** Visitors kept getting the cached page until it
+  expired, up to an hour later. VeloServe now makes a page again when its PHP or
+  HTML file was changed, replaced or deleted, or when a file that takes precedence
+  was added, such as `index.php` next to `index.html`. Changes to files that a PHP
+  script includes, such as a WordPress theme, still need a purge.
 - **`veloserve cache purge` and `cache stats` work.** They reported success, or no
   numbers, without contacting the server. They now use the control API, so they
   need a token and take `--api` like `cache warm`, and fail with an error when the
