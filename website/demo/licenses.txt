@@ -4,6 +4,8 @@ Everything runs as separate, unmodified programs. Exact versions of the Alpine a
 https://veloserve.io/demo/runtime.txt
 
 VeloServe                MIT                   https://github.com/veloserve/veloserve
+VeloPanel                proprietary           https://veloserve.io
+                         Not covered by the MIT license of VeloServe. Only in the demo with VeloPanel.
 unkernel, with Linux     GPL-2.0, SDK: MIT     https://github.com/pithings/unkernel
   Versions, source code and notices of its parts: https://veloserve.io/demo/files/THIRD-PARTY.md
   License texts: https://veloserve.io/demo/files/LICENSE and https://veloserve.io/demo/files/LICENSE-MIT

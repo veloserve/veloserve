@@ -35,6 +35,10 @@
         #start h1 { font-size: clamp(30px, 5vw, 44px); line-height: 1.15; margin-bottom: 14px; }
         #start p { color: var(--soft); margin-bottom: 20px; }
         #start button { font-size: 18px; padding: 14px 26px; }
+        .choices { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); text-align: left; }
+        #start .choices button { display: flex; flex-direction: column; gap: 8px; padding: 20px; border-width: 2px; }
+        .choices span { font-size: 15px; font-weight: 400; line-height: 1.4; }
+        .choices span:last-child { font-size: 14px; opacity: .85; margin-top: auto; }
         #start small { display: block; margin-top: 14px; color: var(--soft); }
         progress { width: 100%; height: 10px; accent-color: #c2410c; }
         .error { border: 1px solid var(--accent); border-radius: 8px; padding: 14px; text-align: left; }
@@ -52,6 +56,9 @@
         .facts { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 6px 12px; font: 13px "JetBrains Mono", monospace; color: var(--soft); border-bottom: 1px solid var(--line); }
         .facts b { color: var(--text); }
         .facts b.hit { color: var(--ok); }
+        .wide { grid-column: 1 / -1; height: min(820px, 85vh); }
+        .bar strong { padding: 0 4px; }
+        .bar span { font-size: 14px; color: var(--soft); }
         iframe { flex: 1; border: 0; background: #fff; }
         .tabs button[aria-selected=true] { border-color: var(--accent); color: var(--accent); }
         .tabs span { margin-left: auto; font-size: 13px; color: var(--soft); }
@@ -72,25 +79,34 @@
         <section id="start">
             <h1>Try VeloServe in this tab</h1>
             <p>This starts the real VeloServe <span class="version"></span> with PHP on a small Linux computer inside your browser. No account and nothing to install. What you do here stays in this tab.</p>
-            <button class="primary" id="go">Start VeloServe</button>
+            <div class="choices" id="choices">
+                <button class="primary" id="go">Start VeloServe <span>A clean web server with PHP</span><span>Downloads about <span class="megabytes">20</span> MB</span></button>
+                <button id="go-panel" hidden>Start VeloServe + VeloPanel <span>The web server and our hosting control panel, with one website set up</span><span>Downloads about <span class="panel-megabytes"></span> MB</span></button>
+            </div>
             <div id="loading" hidden><progress id="bar" max="1" aria-labelledby="stage"></progress><p id="stage" role="status"></p></div>
             <div id="problem" class="error" role="alert" hidden></div>
-            <small id="size">The first start downloads about <span class="megabytes">20</span> MB.</small>
         </section>
 
         <section id="demo" hidden>
             <div class="tries">
                 <strong>Try this:</strong>
+                <button data-try="files" data-with="panel">Change the website in the panel</button>
+                <button data-try="services" data-with="panel">Stop the web server</button>
+                <button data-try="limit" data-with="panel">Look at the hosting account</button>
                 <button data-try="again">Load the page again</button>
-                <button data-try="purge">Empty the cache</button>
+                <button data-try="purge" data-with="server">Empty the cache</button>
                 <button data-try="secret">Ask for the .env file</button>
-                <button data-try="api">Use the API without a token</button>
+                <button data-try="api" data-with="server">Use the API without a token</button>
                 <button data-try="edit">Change the PHP code</button>
             </div>
             <div class="result" id="result" role="status"></div>
+            <div class="pane wide" id="panel-pane" hidden>
+                <div class="bar"><strong>VeloPanel</strong><span>User <b>admin</b>, password <b>demo-panel-1</b></span></div>
+                <iframe id="panel" title="VeloPanel"></iframe>
+            </div>
             <div class="pane">
                 <div class="bar">
-                    <form id="address"><label>http://localhost<input id="path" value="/" aria-label="Address" autocomplete="off" spellcheck="false"></label><button>Load</button></form>
+                    <form id="address"><label><span id="origin">http://localhost</span><input id="path" value="/" aria-label="Address" autocomplete="off" spellcheck="false"></label><button>Load</button></form>
                 </div>
                 <div class="facts" id="facts"></div>
                 <iframe id="view" title="The website served by VeloServe" sandbox="allow-scripts allow-forms"></iframe>
@@ -111,6 +127,7 @@
 
         <section class="about" id="about" hidden>
             <p><strong>How fast is it really?</strong> Faster than here. Your browser translates every instruction, so do not use this page to measure speed.</p>
+            <p id="about-panel" hidden><strong>What is missing?</strong> This small system has no databases, email, FTP, DNS or network, so those parts of VeloPanel stay empty. Without a license, VeloPanel manages one account with one website.</p>
             <p><strong>Like it?</strong> <a href="/#install">Install VeloServe</a> on your own server. Reloading this page starts over with a clean system.</p>
             <p>Linux runs here thanks to <a href="https://github.com/pithings/unkernel">unkernel</a>, with files from Alpine Linux and Debian. <a href="/demo/licenses.txt">Licenses and source code</a>.</p>
         </section>
