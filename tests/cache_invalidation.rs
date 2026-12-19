@@ -244,6 +244,51 @@ async fn cache_commands_reach_the_running_server() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_unclear_purge_is_refused_and_purges_nothing() -> Result<()> {
+    let server = TestServer::start().await?;
+    let connector = HttpConnector::new();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
+    let purge = |query: &str| format!("/api/v1/cache/purge{}", query);
+
+    warm_path(&client, server.addr, "/catalog/a.html").await?;
+    warm_path(&client, server.addr, "/catalog/b.html").await?;
+
+    for query in [
+        "?path=/catalog/a.html",
+        "?domain=",
+        "?domain",
+        "?domian=example.test",
+        "?domain=example.test&tag=shop",
+        "?domain=example.test&domain=other.test",
+    ] {
+        let response = get_json(&client, server.addr, &purge(query)).await?;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{}", query);
+        assert_eq!(response.body["success"], false, "{}", query);
+        for page in ["/catalog/a.html", "/catalog/b.html"] {
+            let page = get_path(&client, server.addr, page).await?;
+            assert_eq!(page.cache_header.as_deref(), Some("HIT"), "{}", query);
+        }
+    }
+
+    // With the domain, only that page goes.
+    let query = purge("?domain=example.test&path=/catalog/a.html");
+    let response = get_json(&client, server.addr, &query).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let a = get_path(&client, server.addr, "/catalog/a.html").await?;
+    let b = get_path(&client, server.addr, "/catalog/b.html").await?;
+    assert_eq!(a.cache_header.as_deref(), Some("MISS"));
+    assert_eq!(b.cache_header.as_deref(), Some("HIT"));
+
+    // Without parameters, everything does.
+    let response = get_json(&client, server.addr, &purge("")).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    let b = get_path(&client, server.addr, "/catalog/b.html").await?;
+    assert_eq!(b.cache_header.as_deref(), Some("MISS"));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn cache_warm_endpoint_processes_queue_and_populates_cache() -> Result<()> {
     let server = TestServer::start().await?;
     let connector = HttpConnector::new();
