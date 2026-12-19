@@ -46,11 +46,8 @@ journalctl -u veloserve -f
 ## Configuration
 
 ```bash
-# Test config for errors
+# Test config for errors and show the main settings
 veloserve config test --config /etc/veloserve/veloserve.toml
-
-# Show parsed config
-veloserve config show --config /etc/veloserve/veloserve.toml
 
 # Print default config template
 veloserve config show-default
@@ -114,15 +111,9 @@ curl -s -H "$AUTH" -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=exam
 curl -s -H "$AUTH" -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=example.com&path=/shop" | jq .
 ```
 
-## PHP Information
+## PHP Versions
 
 ```bash
-# Show PHP configuration
-veloserve php info
-
-# Test PHP execution
-veloserve php test
-
 # Find installed EA-PHP versions
 ls /opt/cpanel/ea-php*/root/usr/bin/php-cgi
 ```
@@ -173,7 +164,7 @@ bash /usr/local/veloserve/cpanel/hooks/install-hooks.sh
 veloserve --version
 
 # Detailed version info
-veloserve version
+veloserve --version
 ```
 
 ## Next Steps

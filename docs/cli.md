@@ -30,11 +30,12 @@ veloserve start [OPTIONS]
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--root <PATH>` | Document root | from config |
-| `--listen <ADDR>` | Listen address | `0.0.0.0:8080` |
-| `--workers <NUM>` | Worker threads | auto |
-| `--daemon` | Run in background | false |
+| `--root <DIR>` | Serve this directory for every domain, without a configuration file and without caching | none |
+| `--listen <ADDR>` | Address to use with `--root`: `IP:port` or `unix:/path/to.sock` | `0.0.0.0:8080` |
 | `--pid-file <PATH>` | PID file location | `/var/run/veloserve.pid` |
+
+VeloServe stays in the foreground. Use systemd to run it in the background. A
+server started with `--root` writes no PID file: stop it with Ctrl+C.
 
 **Examples:**
 
@@ -47,9 +48,6 @@ veloserve start --root /var/www/html
 
 # Start on custom port
 veloserve start --root /var/www --listen 0.0.0.0:3000
-
-# Start as daemon
-veloserve start --daemon --pid-file /var/run/veloserve.pid
 
 # Start with config file
 veloserve --config /etc/veloserve/veloserve.toml start
@@ -90,10 +88,6 @@ VeloServe Status
 ================
 Status: Running
 PID: 12345
-Uptime: 2h 34m 12s
-Workers: 4
-Active connections: 127
-Requests served: 1,234,567
 ```
 
 ### config
@@ -112,15 +106,7 @@ veloserve config test [--config <FILE>]
 
 ```bash
 veloserve config test --config /etc/veloserve/veloserve.toml
-# Output: ✓ Configuration is valid.
-```
-
-#### config show
-
-Show parsed configuration.
-
-```bash
-veloserve config show [--config <FILE>]
+# Prints the main settings, then: ✓ Configuration test passed.
 ```
 
 #### config show-default
@@ -208,58 +194,6 @@ veloserve cache warm --deterministic --api http://127.0.0.1:8080
 veloserve cache warm --url https://example.com/ --api-token "a-generated-secret"
 ```
 
-### php
-
-PHP information commands.
-
-#### php info
-
-Show PHP configuration.
-
-```bash
-veloserve php info
-```
-
-**Output:**
-
-```
-PHP Information
-===============
-Mode: CGI (php-cgi)
-Binary: /usr/bin/php-cgi
-Version: 8.3.6
-Workers: 4
-Memory limit: 256M
-Extensions: curl, gd, mbstring, mysql, opcache, xml, zip
-```
-
-#### php test
-
-Test PHP execution.
-
-```bash
-veloserve php test
-```
-
-Runs a simple PHP script to verify PHP is working.
-
-### version
-
-Show version information.
-
-```bash
-veloserve version
-```
-
-**Output:**
-
-```
-VeloServe 1.0.5
-PHP mode: CGI (php-cgi 8.3.6)
-Built with: Rust 1.75.0
-Features: http2, tls, cache
-```
-
 ## Examples
 
 ### Development
@@ -276,7 +210,7 @@ RUST_LOG=debug veloserve start --root ./public
 
 ```bash
 # Start with production config
-veloserve --config /etc/veloserve/production.toml start --daemon
+veloserve --config /etc/veloserve/production.toml start
 
 # Check status
 veloserve status
@@ -310,11 +244,8 @@ RUST_LOG=veloserve=debug veloserve start
 # Test config
 veloserve config test
 
-# Check PHP
-veloserve php test
-
-# View all settings
-veloserve config show
+# Check the PHP binary
+php-cgi -v
 ```
 
 ## Exit Codes
@@ -322,17 +253,13 @@ veloserve config show
 | Code | Description |
 |------|-------------|
 | 0 | Success |
-| 1 | General error |
-| 2 | Configuration error |
-| 3 | PHP error |
-| 4 | Permission error |
-| 5 | Port already in use |
+| 1 | The command failed; the message says why |
+| 2 | Unknown command or option |
 
 ## Signals
 
 | Signal | Action |
 |--------|--------|
-| `SIGTERM` | Graceful shutdown |
-| `SIGINT` | Graceful shutdown (Ctrl+C) |
+| `SIGTERM` | Stop; requests in progress are cut off |
+| `SIGINT` (Ctrl+C) | Stop; requests in progress are cut off |
 | `SIGHUP` | Reload configuration |
-| `SIGUSR1` | Reopen log files |

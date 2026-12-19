@@ -59,6 +59,10 @@
   `config reload` depend on it and never found a running server before.
 - cPanel: an invalid configuration is no longer applied by restarting the
   server, which took it down. The WHM editor reports it instead.
+- **`veloserve start --root <dir> --listen <address>` works.** It is the first
+  command in the README and the installer, but failed with an error. It serves one
+  directory without a configuration file. `--config` is now also accepted after
+  the command, as in `veloserve config test --config <file>`.
 - An invalid `listen` address is now reported by `veloserve config validate`.
 - `GET /api/v1/metrics` now reports the real number of requests served since process start in `requests_total`. It was previously hardcoded to `0`, so the field was structurally always wrong.
 - **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised

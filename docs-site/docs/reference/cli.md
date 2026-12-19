@@ -28,12 +28,12 @@ veloserve start [OPTIONS]
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--root <PATH>` | Document root | from config |
-| `--listen <ADDR>` | Listen address | `0.0.0.0:8080` |
-| `--workers <NUM>` | Worker threads | auto |
-| `--daemon` | Run in background | false |
-| `--foreground` | Run in foreground | false |
+| `--root <DIR>` | Serve this directory for every domain, without a configuration file and without caching | none |
+| `--listen <ADDR>` | Address to use with `--root`: `IP:port` or `unix:/path/to.sock` | `0.0.0.0:8080` |
 | `--pid-file <PATH>` | PID file location | `/var/run/veloserve.pid` |
+
+VeloServe stays in the foreground. Use systemd to run it in the background. A
+server started with `--root` writes no PID file: stop it with Ctrl+C.
 
 ```bash
 # Quick start
@@ -44,9 +44,6 @@ veloserve start --root /var/www --listen 0.0.0.0:3000
 
 # With config file
 veloserve --config /etc/veloserve/veloserve.toml start
-
-# As daemon
-veloserve start --daemon --pid-file /var/run/veloserve.pid
 ```
 
 ### stop
@@ -80,9 +77,6 @@ Configuration management commands.
 ```bash
 # Test config for errors
 veloserve config test [--config <FILE>]
-
-# Show parsed config
-veloserve config show [--config <FILE>]
 
 # Print default config template
 veloserve config show-default
@@ -123,42 +117,18 @@ veloserve cache warm --urls warm-targets.txt --api http://127.0.0.1:8080
 veloserve cache warm --deterministic --api http://127.0.0.1:8080
 ```
 
-### php
-
-PHP information commands.
-
-```bash
-# Show PHP configuration
-veloserve php info
-
-# Test PHP execution
-veloserve php test
-```
-
-### version
-
-Show detailed version information.
-
-```bash
-veloserve version
-```
-
 ## Exit Codes
 
 | Code | Description |
 |------|-------------|
 | 0 | Success |
-| 1 | General error |
-| 2 | Configuration error |
-| 3 | PHP error |
-| 4 | Permission error |
-| 5 | Port already in use |
+| 1 | The command failed; the message says why |
+| 2 | Unknown command or option |
 
 ## Signals
 
 | Signal | Action |
 |--------|--------|
-| `SIGTERM` | Graceful shutdown |
-| `SIGINT` | Graceful shutdown (Ctrl+C) |
+| `SIGTERM` | Stop; requests in progress are cut off |
+| `SIGINT` (Ctrl+C) | Stop; requests in progress are cut off |
 | `SIGHUP` | Reload configuration |
-| `SIGUSR1` | Reopen log files |
