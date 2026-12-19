@@ -192,6 +192,57 @@ async fn magento_style_invalidation_contract_works() -> Result<()> {
     Ok(())
 }
 
+/// Purge and stats used to print a result without contacting the server.
+#[tokio::test]
+async fn cache_commands_reach_the_running_server() -> Result<()> {
+    let server = TestServer::start().await?;
+    let client: Client<_, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let api = format!("http://{}", server.addr);
+    let cache = |args: &[&str], token: &str| {
+        Command::new(env!("CARGO_BIN_EXE_veloserve"))
+            .arg("cache")
+            .args(args)
+            .args(["--api", &api])
+            .env("VELOSERVE_API_TOKEN", token)
+            .output()
+    };
+    let path = "/catalog/a.html";
+
+    for purge in [
+        &["purge", "--all"][..],
+        &["purge", "--domain", "example.test"],
+        &["purge", "--tag", "domain:example.test"],
+    ] {
+        warm_path(&client, server.addr, path).await?;
+        let output = cache(purge, TEST_API_TOKEN)?;
+        assert!(output.status.success(), "{purge:?}: {output:?}");
+        let page = get_path(&client, server.addr, path).await?;
+        assert_eq!(page.cache_header.as_deref(), Some("MISS"), "{purge:?}");
+    }
+
+    let output = cache(&["stats"], TEST_API_TOKEN)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("Entries:      1 in memory"), "{stdout}");
+
+    // Another domain, a refused token and a missing target leave the page alone.
+    assert!(cache(&["purge", "--domain", "other.test"], TEST_API_TOKEN)?
+        .status
+        .success());
+    let refused = cache(&["purge", "--all"], "wrong")?;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!String::from_utf8_lossy(&refused.stdout).contains("Purged"));
+    assert!(!cache(&["purge"], TEST_API_TOKEN)?.status.success());
+    let page = get_path(&client, server.addr, path).await?;
+    assert_eq!(page.cache_header.as_deref(), Some("HIT"));
+
+    drop(server);
+    assert!(!cache(&["purge", "--all"], TEST_API_TOKEN)?.status.success());
+    assert!(!cache(&["stats"], TEST_API_TOKEN)?.status.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn cache_warm_endpoint_processes_queue_and_populates_cache() -> Result<()> {
     let server = TestServer::start().await?;

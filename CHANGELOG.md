@@ -20,6 +20,11 @@
 
 ### VeloServe server
 
+- **`veloserve cache purge` and `cache stats` work.** They reported success, or no
+  numbers, without contacting the server. They now use the control API, so they
+  need a token and take `--api` like `cache warm`, and fail with an error when the
+  server refuses or cannot be reached. `cache purge` needs exactly one of `--all`,
+  `--domain` and `--tag`.
 - **Restart `vephp` together with VeloServe when upgrading.** The messages between
   them have a new encoding. Pages cached on disk or in Redis by an older release
   are ignored and stored again.
