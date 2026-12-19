@@ -42,6 +42,11 @@ ini_settings = [
 
 Files ending in `.php` and `.phtml` are run as PHP.
 
+!!! warning "Known problem in 1.0.7"
+    With `"cgi"` and `"socket"`, images, archives and other binary files that PHP sends
+    arrive empty or damaged, and most headers that PHP sets are dropped. Fixed in
+    1.1.0.
+
 ## CGI Mode
 
 ```toml

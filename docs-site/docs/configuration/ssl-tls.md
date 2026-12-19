@@ -1,6 +1,6 @@
 # SSL / TLS Configuration
 
-VeloServe supports HTTPS via `rustls`, a pure-Rust TLS implementation, with HTTP/2 and SNI.
+VeloServe supports HTTPS via `rustls`, with TLS 1.2 and 1.3 and a certificate per domain (SNI).
 
 ## Enabling HTTPS
 
@@ -24,20 +24,8 @@ from it served no TLS. Use `[server] listen_ssl` with `[ssl]` as shown above.
 
 ## HTTP/2
 
-HTTP/2 is negotiated over TLS via ALPN and requires no configuration. The HTTPS
-listener advertises `h2` and `http/1.1`, in that order, on every connection:
-
-- A client that asks for `h2` is served HTTP/2.
-- A client that asks for `http/1.1`, or sends no ALPN extension at all, is
-  served HTTP/1.1.
-
-There is no key to turn ALPN off or to reorder the list. HTTP/2 is only offered
-on the HTTPS listener — the plaintext `listen` port is always HTTP/1.1, as
-VeloServe does not implement h2c (cleartext HTTP/2) or HTTP/3.
-
-An HTTP/2 connection with no open request is closed after `[server]
-keepalive_timeout` seconds. Each connection can carry up to 200 requests at once,
-and counts once towards `max_connections`.
+Version 1.0.7 answers with HTTP/1.1 only. From 1.1.0, HTTPS connections use HTTP/2
+without any configuration. For HTTP/2 before that, put a proxy or CDN in front.
 
 ## Global SSL (Fallback Certificate)
 
@@ -86,10 +74,10 @@ ssl_certificate = "/etc/letsencrypt/live/example.com/fullchain.pem"
 ssl_certificate_key = "/etc/letsencrypt/live/example.com/privkey.pem"
 ```
 
-Reload VeloServe after certificate renewal:
+Restart VeloServe after certificate renewal:
 
 ```bash
-systemctl reload veloserve
+systemctl restart veloserve
 ```
 
 ## Self-Signed Certificates

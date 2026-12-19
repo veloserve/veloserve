@@ -14,9 +14,6 @@ systemctl stop veloserve
 # Restart VeloServe
 systemctl restart veloserve
 
-# Reload configuration (graceful, no downtime)
-systemctl reload veloserve
-
 # Check status
 systemctl status veloserve
 
@@ -47,7 +44,7 @@ journalctl -u veloserve -f
 
 ```bash
 # Test config for errors and show the main settings
-veloserve config test --config /etc/veloserve/veloserve.toml
+veloserve --config /etc/veloserve/veloserve.toml config test
 
 # Print default config template
 veloserve config show-default
@@ -67,27 +64,18 @@ veloserve config convert-apache \
 ## Cache Operations
 
 ```bash
-# Show cache statistics
-veloserve cache stats
-
-# Purge all cached content
-veloserve cache purge --all
-
-# Purge a specific domain
-veloserve cache purge --domain example.com
-
-# Purge by tag
-veloserve cache purge --tag category_5
-
 # Warm cache from URL list file
 veloserve cache warm --urls /root/cache-warm-urls.txt
 ```
+
+To see statistics or purge, use the API below. In 1.0.7, `veloserve cache purge` and
+`cache stats` do not reach the server.
 
 ## Cache API Operations
 
 The control API requires one of the server's bearer tokens. Create one in *WHM →
 VeloServe → Settings → API Tokens* (which writes `[api] tokens` in
-`veloserve.toml` and reloads the server), or export `VELOSERVE_API_TOKEN`.
+`veloserve.toml` and restarts the server), or export `VELOSERVE_API_TOKEN`.
 Without any token every `/api/v1/*` request is refused with `503`, and a wrong
 token gets `401`.
 

@@ -86,7 +86,8 @@ root = "/var/www/html"
 | `workers` | Max concurrent PHP processes | `4` |
 | `memory_limit` | PHP memory limit per request | `256M` |
 | `max_execution_time` | Script timeout in seconds | `30` |
-| `extensions` | File extensions treated as PHP | `[".php", ".phtml"]` |
+
+Files ending in `.php` and `.phtml` are run as PHP.
 
 !!! tip "Finding your php-cgi path"
     ```bash
@@ -112,11 +113,7 @@ ini_settings = [
 ## Running
 
 ```bash
-# With config file
-veloserve --config veloserve.toml start
-
-# Quick start (no config file)
-veloserve start --root /var/www/html --listen 0.0.0.0:8080
+veloserve --config veloserve.toml
 ```
 
 ## CGI Environment Variables
@@ -137,7 +134,7 @@ VeloServe sets all standard CGI variables:
 | `SERVER_PORT` | `80` |
 | `HTTPS` | `on` or `off` |
 | `GATEWAY_INTERFACE` | `CGI/1.1` |
-| `SERVER_SOFTWARE` | `VeloServe/1.0.5` |
+| `SERVER_SOFTWARE` | `VeloServe/1.0.7` |
 | `REDIRECT_STATUS` | `200` |
 
 `REMOTE_ADDR` and `HTTPS` describe the TCP connection VeloServe accepted.
@@ -155,6 +152,13 @@ VeloServe supports clean URLs (WordPress, Laravel, etc.) automatically. When a r
 | `/index.php` | `index.php` | (empty) |
 | `/blog/post` | `index.php` | `/blog/post` |
 | `/api/users/1` | `index.php` | `/api/users/1` |
+
+## Known problem in 1.0.7
+
+Images, archives and other binary files that PHP sends arrive empty or damaged, and
+most headers that PHP sets are dropped. `Content-Type`, `Cache-Control`, `Location`
+and `Set-Cookie` do arrive. Files on disk, such as uploaded images, are not
+affected. Fixed in 1.1.0.
 
 ## Troubleshooting
 

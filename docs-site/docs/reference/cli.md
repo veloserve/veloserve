@@ -1,6 +1,12 @@
 # CLI Reference
 
-VeloServe command-line interface reference.
+VeloServe command-line interface reference, for version 1.0.7.
+
+!!! warning "These commands do not work in 1.0.7"
+    `stop`, `restart`, `status`, `config reload`, `cache stats` and `cache purge` do
+    not reach the running server. **`cache purge` reports success but purges
+    nothing.** Use systemd and the [control API](../configuration/cache.md#cache-management-api)
+    as shown below. All six work from 1.1.0.
 
 ## Usage
 
@@ -12,7 +18,8 @@ veloserve [OPTIONS] [COMMAND]
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--config <FILE>` | `-c` | Configuration file path |
+| `--config <FILE>` | `-c` | Configuration file path. Put it before the command |
+| `--verbose` | `-v` | Show debug messages |
 | `--help` | `-h` | Show help message |
 | `--version` | `-V` | Show version |
 
@@ -26,48 +33,22 @@ Start the web server.
 veloserve start [OPTIONS]
 ```
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--root <DIR>` | Serve this directory for every domain, without a configuration file and without caching | none |
-| `--listen <ADDR>` | Address to use with `--root`: `IP:port` or `unix:/path/to.sock` | `0.0.0.0:8080` |
-| `--pid-file <PATH>` | PID file location | `/var/run/veloserve.pid` |
-
-VeloServe stays in the foreground. Use systemd to run it in the background. A
-server started with `--root` writes no PID file: stop it with Ctrl+C.
+VeloServe stays in the foreground. Use systemd to run it in the background.
 
 ```bash
-# Quick start
-veloserve start --root /var/www/html
-
-# Custom port
-veloserve start --root /var/www --listen 0.0.0.0:3000
-
-# With config file
 veloserve --config /etc/veloserve/veloserve.toml start
 ```
 
-### stop
+!!! note "From 1.1.0"
+    `--root` and `--listen` serve a folder without a configuration file, and
+    `--pid-file` sets where the process ID is written.
 
-Stop the running server (sends SIGTERM).
-
-```bash
-veloserve stop
-```
-
-### restart
-
-Restart the server (stop + start).
+### Stop, restart and status
 
 ```bash
-veloserve restart
-```
-
-### status
-
-Show server status.
-
-```bash
-veloserve status
+systemctl stop veloserve
+systemctl restart veloserve
+systemctl status veloserve
 ```
 
 ### config
@@ -75,14 +56,14 @@ veloserve status
 Configuration management commands.
 
 ```bash
-# Test config for errors
-veloserve config test [--config <FILE>]
+# Check that the config can be read
+veloserve --config /etc/veloserve/veloserve.toml config validate
+
+# The same, and show the main settings
+veloserve --config /etc/veloserve/veloserve.toml config test
 
 # Print default config template
 veloserve config show-default
-
-# Reload config without restart
-veloserve config reload
 
 # Convert Apache config
 veloserve config convert-apache --input <FILE> --output <FILE> [--vhosts-only]
@@ -90,31 +71,26 @@ veloserve config convert-apache --input <FILE> --output <FILE> [--vhosts-only]
 
 ### cache
 
-Cache management commands. They use the control API of the running server, so they
-need an API token, from `--api-token` or `VELOSERVE_API_TOKEN`. Use `--api` if the
-server does not listen on `http://127.0.0.1:8080`.
-
 ```bash
-# Show cache statistics
-veloserve cache stats
-
-# Purge all cache
-veloserve cache purge --all
-
-# Purge by domain
-veloserve cache purge --domain example.com
-
-# Purge by tag
-veloserve cache purge --tag "category_5"
-
 # Warm specific URLs
 veloserve cache warm --url https://example.com/
 
 # Warm from a file
 veloserve cache warm --urls warm-targets.txt --api http://127.0.0.1:8080
 
-# Trigger deterministic warm strategy
+# Warm the usual pages of every site
 veloserve cache warm --deterministic --api http://127.0.0.1:8080
+```
+
+`cache warm` needs an API token, from `--api-token` or `VELOSERVE_API_TOKEN`. Use
+`--api` if the server does not listen on `http://127.0.0.1:8080`.
+
+To see statistics or purge, use the API:
+
+```bash
+AUTH="Authorization: Bearer $VELOSERVE_API_TOKEN"
+curl -H "$AUTH" http://127.0.0.1:8080/api/v1/cache/stats
+curl -H "$AUTH" -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=example.com"
 ```
 
 ## Exit Codes
@@ -131,4 +107,4 @@ veloserve cache warm --deterministic --api http://127.0.0.1:8080
 |--------|--------|
 | `SIGTERM` | Stop; requests in progress are cut off |
 | `SIGINT` (Ctrl+C) | Stop; requests in progress are cut off |
-| `SIGHUP` | Reload configuration |
+| `SIGHUP` | Stops the server in 1.0.7. From 1.1.0 it reloads the configuration |

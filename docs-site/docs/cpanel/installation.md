@@ -9,8 +9,8 @@ Download the pre-built binary for your platform from [GitHub Releases](https://g
 === "AlmaLinux 9 / Rocky 9 / CloudLinux 9"
 
     ```bash
-    curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
-    tar -xzf veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
+    curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-unknown-linux-gnu.tar.gz
+    tar -xzf veloserve-v1.0.7-x86_64-unknown-linux-gnu.tar.gz
     sudo mv veloserve /usr/local/bin/
     sudo chmod +x /usr/local/bin/veloserve
     ```

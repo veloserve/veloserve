@@ -51,8 +51,8 @@ VeloServe can run as a standalone server in CGI or SAPI mode, or as a **drop-in 
 | **Rust Core** | Memory-safe, async I/O with Tokio and Hyper |
 | **PHP without PHP-FPM** | Through `php-cgi`, the `vephp` worker, or embedded in the server |
 | **Page cache** | In memory and on disk or Redis, purged by tag, domain or page |
-| **Built-in CLI** | Cache purge/stats/warm plus config and service commands |
-| **HTTP/2 & TLS** | Modern protocols with SNI-based certificate resolution |
+| **REST API** | Purge, warm and inspect the cache, protected by a token |
+| **TLS** | TLS 1.2 and 1.3 with a certificate per domain. HTTP/2 comes with 1.1.0 |
 | **cPanel Integration** | One-click Apache swap, WHM management UI, cPanel hook auto-sync |
 | **WordPress & Magento** | WordPress cache plugin, and an invalidation API for Magento |
 
@@ -61,6 +61,9 @@ VeloServe can run as a standalone server in CGI or SAPI mode, or as a **drop-in 
 ```bash
 curl -sSL https://veloserve.io/install.sh | bash
 ```
+
+These pages describe version 1.0.7. What only works in the next version is marked
+"From 1.1.0". See the [changelog](changelog.md).
 
 ## Links
 

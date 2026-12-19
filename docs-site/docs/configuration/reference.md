@@ -63,53 +63,17 @@ exclude = ["/wp-admin/*", "/wp-login.php"]
 Settings that VeloServe does not know are ignored without a message, so check
 the spelling if one has no effect.
 
-## Listening on a Unix Socket
+## Not in effect in 1.0.7
 
-To run VeloServe behind a reverse proxy on the same machine without opening a
-port, listen on a Unix domain socket:
+| Setting | In 1.0.7 |
+|---------|----------|
+| `max_connections`, `keepalive_timeout`, `request_timeout`, `max_body_size` | Accepted, but no limit is applied. Set limits in a proxy in front of VeloServe |
+| `[ssl] protocols` | Ignored: TLS 1.2 and 1.3 are always on |
+| `[virtualhost.cache] vary` | Ignored: every visitor gets the same cached page |
+| `[[virtualhost]] error_pages` | Do not use it: the server does not start |
+| `listen` with a Unix socket or a list | Not supported: one `IP:port` only |
 
-```toml
-[server]
-listen = "unix:/run/veloserve/http.sock"
-```
-
-`listen` also takes a list, for example to keep a TCP port as well:
-
-```toml
-[server]
-listen = ["127.0.0.1:8080", "unix:/run/veloserve/http.sock"]
-unix_socket_mode = "0660"
-```
-
-- The path must be absolute and its directory must exist. With systemd, add
-  `RuntimeDirectory=veloserve` to the service to create `/run/veloserve`.
-- `unix_socket_mode` sets the socket permissions in octal. The default `"0666"`
-  lets every local user connect, as they can to a TCP port on localhost.
-- A socket file left behind by a crash is replaced at startup. VeloServe refuses
-  to start if another process is using the socket or if the path is another kind
-  of file.
-- `listen_ssl` takes TCP addresses only. Let the proxy handle TLS.
-- PHP sees `REMOTE_ADDR` as `127.0.0.1`. The real client address is in whatever
-  header the proxy sets, such as `HTTP_X_REAL_IP`.
-- Not available on Windows.
-
-Nginx in front of VeloServe:
-
-```nginx
-location / {
-    proxy_pass http://unix:/run/veloserve/http.sock;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-Proto $scheme;
-}
-```
-
-To check it from the command line:
-
-```bash
-curl --unix-socket /run/veloserve/http.sock http://example.com/
-veloserve cache warm --deterministic --api unix:/run/veloserve/http.sock
-```
+All of them work from 1.1.0.
 
 ## Minimal Configuration
 
@@ -147,39 +111,20 @@ Each configuration section is documented in detail:
 ## Testing Configuration
 
 ```bash
-veloserve config test --config /etc/veloserve/veloserve.toml
+veloserve --config /etc/veloserve/veloserve.toml config test
 ```
 
-## Reloading Configuration
+It finds errors in the file, but not a wrong `listen` address or a missing
+certificate. Check the log after a restart.
 
-Apply config changes without restarting or dropping connections:
+## Applying Changes
+
+Restart the server. Open connections are closed.
 
 ```bash
-# Via CLI
-veloserve config reload
-
-# Via systemd
-systemctl reload veloserve
-
-# Via signal
-kill -HUP $(pidof veloserve)
+systemctl restart veloserve
 ```
 
-`systemctl reload` needs this line in the `[Service]` section of the unit:
-
-```ini
-ExecReload=/usr/local/bin/veloserve --config /etc/veloserve/veloserve.toml config reload --pid $MAINPID
-```
-
-A reload applies the whole file: virtual hosts, API tokens, limits, cache and PHP
-settings, and listen addresses. Certificates are read from disk again even if
-their paths did not change. Cached pages are dropped only for virtual hosts
-whose settings changed; changing `[cache]` starts with an empty in-memory cache.
-
-If the new configuration is invalid, or a listen address, PHP or the
-certificates do not work, the server logs the reason and keeps running on the
-old configuration.
-
-Two changes need a restart: `[php]` when `mode = "embed"`, and moving to a
-listen address that overlaps the current one, such as from `0.0.0.0:80` to
-`127.0.0.1:80`. Reloading is not available on Windows.
+!!! warning "Do not send SIGHUP"
+    In 1.0.7 it stops the server. From 1.1.0, `SIGHUP`, `systemctl reload` and
+    `veloserve config reload` apply changes without dropping connections.

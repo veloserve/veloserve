@@ -23,10 +23,10 @@ Download pre-built binaries from [GitHub Releases](https://github.com/veloserve/
 
 ```bash
 # Download (replace version and arch as needed)
-curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.6/veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/veloserve/veloserve/releases/download/v1.0.7/veloserve-v1.0.7-x86_64-unknown-linux-gnu.tar.gz
 
 # Extract
-tar -xzf veloserve-v1.0.6-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf veloserve-v1.0.7-x86_64-unknown-linux-gnu.tar.gz
 
 # Install
 sudo mv veloserve /usr/local/bin/
@@ -72,6 +72,7 @@ The first check must print `Verified OK` and the second `OK` after the name of y
 ```bash
 git clone https://github.com/veloserve/veloserve.git
 cd veloserve
+git checkout v1.0.7
 cargo build --release
 sudo cp target/release/veloserve /usr/local/bin/
 ```

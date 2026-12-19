@@ -24,8 +24,18 @@ mkdir -p /tmp/mysite
 echo '<?php phpinfo();' > /tmp/mysite/index.php
 echo '<h1>Hello VeloServe!</h1>' > /tmp/mysite/index.html
 
+# Describe the site
+cat > /tmp/mysite.toml <<'EOF'
+[server]
+listen = "127.0.0.1:8080"
+
+[[virtualhost]]
+domain = "*"
+root = "/tmp/mysite"
+EOF
+
 # Start server
-veloserve start --root /tmp/mysite --listen 0.0.0.0:8080
+veloserve --config /tmp/mysite.toml
 ```
 
 Visit http://localhost:8080 🎉

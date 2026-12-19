@@ -53,7 +53,7 @@ warm_batch_size = 64
 VeloServe uses a read-through/write-through flow:
 
 - L1: in-process memory cache (fast path)
-- L2: persistent cache (disk backend for now; redis reserved)
+- L2: persistent cache, on disk or in Redis
 
 On read: L1 miss falls back to L2, and L2 hits are promoted to L1.  
 On write: entries are written to both enabled layers.
@@ -114,11 +114,11 @@ The `exclude` list supports exact matches and prefix rules with `*`.
 - Skips requests with auth/session cookies (WordPress/PHP session style cookies)
 - Skips responses with `Set-Cookie`, `Cache-Control: private`, or `Cache-Control: no-store`
 - Adds `X-Cache: HIT` or `X-Cache: MISS` response headers
-- Stores the response headers the application set alongside the body and replays
-  them on a hit, so headers like `Cache-Control`, `X-Frame-Options` and
-  `X-Content-Type-Options` are identical on a hit and a miss. Hop-by-hop headers,
-  `Set-Cookie` and the headers VeloServe generates per response (`Server`,
-  `X-Powered-By`, `X-Cache`, `Date`, `Content-Length`) are not stored
+- One copy per host and path, for HTTP and HTTPS alike. `[virtualhost.cache] vary`
+  is ignored in 1.0.7, so turn the cache off for sites that send different pages for
+  the same address, for example by language or device
+- A cached page keeps only its `Content-Type`. Other headers the application set are
+  missing on a hit. From 1.1.0 they are kept
 
 ## Cache Management API
 
@@ -156,18 +156,17 @@ POST /api/v1/cache/warm
 # { "urls": ["/", "/shop"], "domain": "example.com", "trigger": "manual" }
 ```
 
-A purge with an unknown or empty parameter, or with a path but no domain, is
-refused with `400` and purges nothing. Only a purge without parameters empties
-the whole cache.
+!!! warning "Check the parameters of a purge"
+    In 1.0.7 a purge with a misspelled parameter, or with a path but no domain,
+    empties the whole cache. From 1.1.0 it is refused with `400`.
 
 ## Cache Management CLI
 
 ```bash
-veloserve cache stats
-veloserve cache purge --all
-veloserve cache purge --domain example.com
-veloserve cache purge --tag category_5
 veloserve cache warm --url https://example.com/
 veloserve cache warm --urls warm-targets.txt --api http://127.0.0.1:8080
 veloserve cache warm --deterministic --api http://127.0.0.1:8080
 ```
+
+In 1.0.7, `veloserve cache purge` and `cache stats` do not reach the server. Use the
+API above. They work from 1.1.0.
