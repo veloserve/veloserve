@@ -20,7 +20,7 @@ pub enum SandboxError {
     Unresolvable,
     /// The path resolved to something other than a regular file.
     NotAFile,
-    /// The path does not have a `.php` extension.
+    /// The path does not have a `.php` or `.phtml` extension.
     NotPhp,
     /// The path resolved outside every configured document root.
     OutsideDocumentRoots,
@@ -35,7 +35,7 @@ impl fmt::Display for SandboxError {
             ),
             Self::Unresolvable => write!(f, "script path does not exist"),
             Self::NotAFile => write!(f, "script path is not a regular file"),
-            Self::NotPhp => write!(f, "script path is not a .php file"),
+            Self::NotPhp => write!(f, "script path is not a .php or .phtml file"),
             Self::OutsideDocumentRoots => {
                 write!(f, "script path is outside every configured document root")
             }
@@ -101,11 +101,7 @@ impl Sandbox {
             return Err(SandboxError::NotAFile);
         }
 
-        let is_php = resolved
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("php"));
-        if !is_php {
+        if !veloserve::php::is_php_script(&resolved) {
             return Err(SandboxError::NotPhp);
         }
 

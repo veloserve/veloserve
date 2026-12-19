@@ -142,6 +142,32 @@ impl Drop for Server {
     }
 }
 
+/// `.phtml` files used to be sent as source code.
+#[tokio::test]
+async fn php_source_is_never_sent() -> Result<()> {
+    for mode in ["cgi", "socket"] {
+        let server = Server::start(mode).await?;
+
+        // The fake php-cgi prints the file, so its header shows that it ran.
+        let output = b"Content-Type: text/plain\r\nX-Ran: yes\r\n\r\nran";
+        for name in ["a.phtml", "b.PHTML", "c.php"] {
+            server.write_script(name, output)?;
+            let (status, headers, body) = server.get(&format!("/{}", name)).await?;
+            assert_eq!(status, StatusCode::OK, "{} {}", mode, name);
+            assert!(headers.contains_key("x-ran"), "{} {}", mode, name);
+            assert_eq!(&body[..], b"ran", "{} {}", mode, name);
+        }
+
+        for name in ["a.phps", "b.php5", "c.PHP7"] {
+            server.write_script(name, b"<?php $password = 'SECRET';")?;
+            let (status, _, body) = server.get(&format!("/{}", name)).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{} {}", mode, name);
+            assert!(!String::from_utf8_lossy(&body).contains("SECRET"));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn php_headers_reach_the_client() -> Result<()> {
     let sent = [

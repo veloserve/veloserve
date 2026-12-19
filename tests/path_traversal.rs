@@ -148,6 +148,41 @@ async fn refuses_to_serve_files_outside_the_document_root() -> Result<()> {
     Ok(())
 }
 
+/// `.env`, `.git` and the like used to be served like any other file.
+#[tokio::test]
+async fn hidden_files_are_not_served() -> Result<()> {
+    let server = TestServer::start().await?;
+    let root = server.docroot.path();
+    for dir in [".git", "shop/.svn", ".well-known/acme-challenge"] {
+        std::fs::create_dir_all(root.join(dir))?;
+    }
+    let hidden = [
+        ".env",
+        ".htaccess",
+        ".git/config",
+        ".git/index.html",
+        "shop/.svn/entries",
+        ".well-known/.env",
+    ];
+    for file in hidden {
+        std::fs::write(root.join(file), SECRET)?;
+    }
+    std::fs::write(root.join(".well-known/acme-challenge/token"), "proof")?;
+
+    let mut uris: Vec<String> = hidden.iter().map(|file| format!("/{}", file)).collect();
+    uris.extend(["/%2eenv", "/.git/", "/shop/..%2f.env", "//.env"].map(String::from));
+    for uri in uris {
+        let (status, body) = get(server.addr, &uri).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{}", uri);
+        assert!(!body.contains(SECRET), "{} leaked a hidden file", uri);
+    }
+
+    let (status, body) = get(server.addr, "/.well-known/acme-challenge/token").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "proof");
+    Ok(())
+}
+
 async fn get(addr: SocketAddr, uri: &str) -> Result<(StatusCode, String)> {
     let connector = HttpConnector::new();
     let client: Client<_, http_body_util::Empty<Bytes>> =

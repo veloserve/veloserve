@@ -8,6 +8,14 @@
 - As part of that check, a symlink under the document root that points outside it is no longer followed; such a request now returns 403 instead of serving the target.
 - The same check now covers directory index files and the front-controller `index.php`, so a symlinked `index.html` inside a directory under the root can no longer point at another tenant's file.
 
+- **Hidden files are no longer served.** Anyone could download `.env`,
+  `.git/config`, `.htaccess` and other files starting with a dot from a document
+  root. VeloServe now treats them, and everything in hidden folders, as not
+  found. `/.well-known/` stays available. **If such a file was in a document root
+  before, treat its passwords and keys as known to others and change them.**
+- **PHP source code is no longer sent to visitors.** `.phtml` files are now run as
+  PHP, as Apache does. Files ending in `.phps` or in an old version number, such
+  as `.php5`, are refused.
 - **The installer checks a signature before it installs anything.** Releases now contain a signed list of checksums, and the signing key is not stored on GitHub, so a file replaced there is refused. The installer needs `openssl` for this. If a download fails, it now stops instead of building from source; systems without a ready-made binary still build from source.
 
 ### VeloServe server

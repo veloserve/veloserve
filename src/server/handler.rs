@@ -358,8 +358,18 @@ impl RequestHandler {
                 .await;
         };
 
-        if file_path.is_file() {
+        // A hidden file is treated as if it did not exist, so the steps below
+        // answer with the application's own 404 page where there is one.
+        let hidden = is_hidden_path(&normalize_request_path(&path));
+
+        if !hidden && file_path.is_file() {
             // Exact file exists
+            if is_unsupported_php_source(&file_path) {
+                let response = self.forbidden("PHP source is not served")?;
+                return self
+                    .finalize_response(response, cache_context.as_ref(), &method)
+                    .await;
+            }
             if self.is_php_file(&file_path) {
                 // PHP file - execute it
                 let response = self
@@ -378,7 +388,7 @@ impl RequestHandler {
         }
 
         // Step 2: If directory, try index files (like DirectoryIndex in Apache)
-        if file_path.is_dir() {
+        if !hidden && file_path.is_dir() {
             for index in &index_files {
                 let index_path = file_path.join(index);
                 // The directory passed the containment check, but the index
@@ -411,7 +421,12 @@ impl RequestHandler {
 
         // Step 3: Check for PHP file with PATH_INFO
         // This handles URLs like /index.php/page/1 or /blog.php/post/hello
-        if let Some(php_info) = self.resolve_php_path_info(doc_root, &path) {
+        let path_info = if hidden {
+            None
+        } else {
+            self.resolve_php_path_info(doc_root, &path)
+        };
+        if let Some(php_info) = path_info {
             let response = self
                 .execute_php(
                     req_parts,
@@ -494,9 +509,7 @@ impl RequestHandler {
 
     /// Check if a file is a PHP file
     fn is_php_file(&self, path: &Path) -> bool {
-        path.extension()
-            .map(|ext| ext.to_str().unwrap_or("").to_lowercase() == "php")
-            .unwrap_or(false)
+        crate::php::is_php_script(path)
     }
 
     /// Resolve PHP path with PATH_INFO support
@@ -2061,6 +2074,28 @@ fn normalize_request_path(path: &str) -> PathBuf {
         .collect()
 }
 
+/// Whether a normalized request path names a hidden file or a file in a hidden
+/// directory: `.env`, `.git/config`, `.htaccess` and the like.
+///
+/// They hold passwords and source code, and end up in document roots all the
+/// time. `/.well-known/` is the one hidden directory meant for the public
+/// (RFC 8615); certificate authorities read it.
+fn is_hidden_path(path: &Path) -> bool {
+    path.components().enumerate().any(|(i, component)| {
+        let name = component.as_os_str();
+        name.as_encoded_bytes().starts_with(b".") && !(i == 0 && name == ".well-known")
+    })
+}
+
+/// PHP files VeloServe does not run. Apache setups do run or hide them, so
+/// sending them as a download would publish their source.
+fn is_unsupported_php_source(path: &Path) -> bool {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    ["php3", "php4", "php5", "php7", "php8", "phps"]
+        .iter()
+        .any(|name| extension.eq_ignore_ascii_case(name))
+}
+
 /// Verify that a resolved path really lives inside `doc_root` on disk.
 ///
 /// `normalize_request_path` already guarantees containment lexically;
@@ -2376,6 +2411,33 @@ mod tests {
             PathBuf::from("my file.txt")
         );
         assert_eq!(normalize_request_path("/"), PathBuf::new());
+    }
+
+    #[test]
+    fn hidden_paths_are_recognized_after_decoding() {
+        let hidden = |path: &str| is_hidden_path(&normalize_request_path(path));
+
+        for path in [
+            "/.env",
+            "/%2eenv",
+            "/.git/config",
+            "/shop/.git/HEAD",
+            "/%2Fshop%2F.env",
+            "/.well-known/.secret",
+            "/shop/.well-known/x",
+            "/...",
+        ] {
+            assert!(hidden(path), "{}", path);
+        }
+        for path in [
+            "/",
+            "/a.b/c.env",
+            "/./index.html",
+            "/shop/../index.html",
+            "/.well-known/acme-challenge/token",
+        ] {
+            assert!(!hidden(path), "{}", path);
+        }
     }
 
     #[test]
