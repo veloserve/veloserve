@@ -14,7 +14,7 @@ VeloServe can run as a standalone server in CGI or SAPI mode, or as a **drop-in 
 
     ---
 
-    Run VeloServe with PHP in a browser tab. No account, nothing to install.
+    Run VeloServe with PHP in a browser tab, alone or with VeloPanel. No account, nothing to install.
 
     [:octicons-arrow-right-24: Start the demo](https://veloserve.io/demo)
 

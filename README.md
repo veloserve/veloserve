@@ -25,7 +25,9 @@ A web server written in Rust, built as an alternative to LiteSpeed, Nginx and Ap
 
 **[veloserve.io/demo](https://veloserve.io/demo)** runs VeloServe with PHP in a browser tab, on a small Linux system that [unkernel](https://github.com/pithings/unkernel) starts there. You need no account and install nothing.
 
-See the page cache work, edit a PHP page, and use a root terminal. The first start downloads about 17 MB and needs a current Chrome, Edge, Firefox or Safari. Do not measure speed there: everything is much slower than on a real server.
+See the page cache work, edit a PHP page, and use a root terminal. A second button adds VeloPanel, our proprietary hosting control panel, with one website set up.
+
+The first start downloads about 17 MB, or 23 MB with VeloPanel, and needs a current Chrome, Edge, Firefox or Safari. Do not measure speed there: everything is much slower than on a real server.
 
 ---
 
