@@ -24,9 +24,10 @@ jobs:
             archive: tar.gz
             suffix: ""
 
-          # Linux x86_64 with PHP embed SAPI (Ubuntu, for dev/non-cPanel)
+          # Linux x86_64 with PHP embed SAPI (Ubuntu, for dev/non-cPanel).
+          # Fixed version: the binary needs the PHP of the Ubuntu it is built on.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             archive: tar.gz
             suffix: "-php-embed"
             php_embed: true
@@ -78,7 +79,7 @@ jobs:
         if: matrix.php_embed
         run: |
           sudo apt-get update
-          sudo apt-get install -y php-dev libphp-embed libxml2-dev libsodium-dev libargon2-dev llvm-dev libclang-dev clang
+          sudo apt-get install -y php-dev libphp-embed libxml2-dev libsodium-dev libargon2-dev zlib1g-dev llvm-dev libclang-dev clang
 
       - name: Build (AlmaLinux container)
         if: matrix.container == 'almalinux:9'
@@ -156,6 +157,9 @@ jobs:
           draft: true
           body: |
             ## VeloServe ${{ github.ref_name }}
+
+            **What changed, and what to do before you upgrade: [Changelog](https://docs.veloserve.io/changelog/)**
+            ([full list](https://github.com/veloserve/veloserve/blob/${{ github.ref_name }}/CHANGELOG.md))
 
             ### Installation
 
