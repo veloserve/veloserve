@@ -1,12 +1,39 @@
 # Changelog
 
-## Unreleased
+## 1.0.7 - unreleased
+
+Security fixes only. **Everyone should upgrade:** all earlier releases let anyone
+read files outside the website's folder and use the control API without a token.
+
+**Before you upgrade**
+
+- The control API and the WordPress plugin need a token now. Set `[api] tokens` or
+  `VELOSERVE_API_TOKEN`, and the same token in the plugin. Websites themselves keep
+  working without it.
+- If you run `vephp`, start it with `--docroot` and add the user VeloServe runs as
+  to the group of the socket.
+
+**After you upgrade**
+
+- Treat passwords and keys in files the server could read as known to others, above
+  all `.env`, `.git` and `wp-config.php`, and change them.
 
 ### Security
 
 - Fixed a path traversal that let any unauthenticated request read **and execute** files outside the virtual host's document root. `resolve_path` stripped the leading `/` before percent-decoding, so an encoded separator (`/%2Fetc%2Fpasswd`) decoded into a root component afterwards and `Path::join` discarded the document root entirely. On shared hosting that meant reading — and, for a `.php` target, running — another tenant's files. Request paths are now decoded first and reduced to their normal components only, and the resolved path is checked against the canonicalized document root before anything is served or executed.
 - As part of that check, a symlink under the document root that points outside it is no longer followed; such a request now returns 403 instead of serving the target.
 - The same check now covers directory index files and the front-controller `index.php`, so a symlinked `index.html` inside a directory under the root can no longer point at another tenant's file.
+
+- **Hidden files are no longer served.** Anyone could download `.env`,
+  `.git/config`, `.htaccess` and other files starting with a dot from a document
+  root. VeloServe now treats them, and everything in hidden folders, as not
+  found. `/.well-known/` stays available. **If such a file was in a document root
+  before, treat its passwords and keys as known to others and change them.**
+- **PHP source code is no longer sent to visitors.** `.phtml` files are now run as
+  PHP, as Apache does. Files ending in `.phps` or in an old version number, such
+  as `.php5`, are refused.
+- Pages cached on disk or in Redis by an earlier release are ignored, because they
+  can contain pages from outside a document root.
 
 ### VeloServe server
 

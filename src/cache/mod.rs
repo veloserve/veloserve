@@ -179,7 +179,9 @@ impl DiskCacheLayer {
 
     fn key_path(&self, key: &str) -> PathBuf {
         self.root
-            .join(format!("{}.bin", filesystem_safe_key(key.as_bytes())))
+            // Not ".bin", as up to 1.0.6: those entries can hold pages from
+            // outside a document root, and would outlive the upgrade.
+            .join(format!("{}.v2.bin", filesystem_safe_key(key.as_bytes())))
     }
 
     fn entry_paths(&self) -> std::io::Result<Vec<PathBuf>> {
@@ -285,7 +287,8 @@ impl RedisCacheLayer {
             client,
             pool: Mutex::new(Vec::new()),
             max_pool_size: 8,
-            namespace: "veloserve:v1".to_string(),
+            // Not v1, for the same reason as in DiskCacheLayer::key_path.
+            namespace: "veloserve:v2".to_string(),
         })
     }
 
