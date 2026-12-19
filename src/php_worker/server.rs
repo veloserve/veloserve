@@ -282,7 +282,17 @@ fn send_response(
     stream: &mut UnixStream,
     response: &PhpResponse,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let response_bytes = postcard::to_stdvec(response)?;
+    let mut response_bytes = postcard::to_stdvec(response)?;
+    // Without this, VeloServe only sees the connection close and cannot log why.
+    if response_bytes.len() > protocol::MAX_FRAME_BYTES as usize {
+        let message = format!(
+            "PHP response of {} bytes is larger than the {} bytes vephp can pass on",
+            response_bytes.len(),
+            protocol::MAX_FRAME_BYTES
+        );
+        eprintln!("[vephp] {}", message);
+        response_bytes = postcard::to_stdvec(&PhpResponse::error(&message))?;
+    }
     protocol::write_frame(stream, &response_bytes)?;
     Ok(())
 }

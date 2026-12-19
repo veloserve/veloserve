@@ -45,6 +45,9 @@
   `listen` also accepts a list, so TCP and Unix sockets can be used together, and
   `unix_socket_mode` sets the socket permissions. Existing configurations are
   unaffected. `veloserve cache warm --api` accepts `unix:` addresses too.
+- **Uploads and PHP responses over 8 MB work with `vephp`.** They failed with an
+  error page. The limit is now 1 GB, and uploads are still limited by
+  `[server] max_body_size`.
 - **Configuration reload works** (#52). `SIGHUP`, `systemctl reload` and
   `veloserve config reload` apply the changed configuration, including virtual
   hosts, certificates, PHP settings and listen addresses, without dropping

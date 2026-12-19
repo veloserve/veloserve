@@ -16,12 +16,31 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-/// Largest frame accepted in either direction.
+/// Largest frame accepted in either direction: an upload on its way to PHP, or
+/// a file PHP sends back. Uploads are limited before this by `[server]
+/// max_body_size`.
+pub const MAX_FRAME_BYTES: u32 = 1024 * 1024 * 1024;
+
+/// Memory set aside for a frame before any of it has arrived.
 ///
-/// A caller on the socket is untrusted, so the declared length is a memory
-/// allocation request from a stranger and has to be bounded before it is
-/// honoured.
-pub const MAX_FRAME_BYTES: u32 = 8 * 1024 * 1024;
+/// A caller on the socket is untrusted, so the length it declares must not
+/// decide how much is allocated. Beyond this, memory grows with the bytes that
+/// were really sent.
+const INITIAL_FRAME_CAPACITY: usize = 64 * 1024;
+
+fn frame_buffer(length: u32) -> Vec<u8> {
+    Vec::with_capacity((length as usize).min(INITIAL_FRAME_CAPACITY))
+}
+
+fn check_complete(payload: Vec<u8>, length: u32) -> io::Result<Option<Vec<u8>>> {
+    if payload.len() == length as usize {
+        return Ok(Some(payload));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("frame ended after {} of {length} bytes", payload.len()),
+    ))
+}
 
 /// Read one length-prefixed frame.
 ///
@@ -44,9 +63,9 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
         ));
     }
 
-    let mut payload = vec![0u8; length as usize];
-    reader.read_exact(&mut payload)?;
-    Ok(Some(payload))
+    let mut payload = frame_buffer(length);
+    reader.take(u64::from(length)).read_to_end(&mut payload)?;
+    check_complete(payload, length)
 }
 
 /// Write one length-prefixed frame.
@@ -66,7 +85,6 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
     writer.flush()
 }
 
-/// Types of PHP requests
 /// Async [`read_frame`], for the VeloServe side of the socket.
 pub async fn read_frame_async<R>(reader: &mut R) -> io::Result<Option<Vec<u8>>>
 where
@@ -89,9 +107,12 @@ where
         ));
     }
 
-    let mut payload = vec![0u8; length as usize];
-    reader.read_exact(&mut payload).await?;
-    Ok(Some(payload))
+    let mut payload = frame_buffer(length);
+    reader
+        .take(u64::from(length))
+        .read_to_end(&mut payload)
+        .await?;
+    check_complete(payload, length)
 }
 
 /// Async [`write_frame`], for the VeloServe side of the socket.
@@ -116,6 +137,7 @@ where
     writer.flush().await
 }
 
+/// Types of PHP requests
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum RequestType {
     /// Execute a PHP script
@@ -360,6 +382,23 @@ mod tests {
 
         let error = read_frame(&mut frame.as_slice()).expect_err("must reject");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The declared length alone must not reserve memory for the whole frame.
+    #[test]
+    fn a_declared_length_does_not_decide_the_allocation() {
+        assert!(frame_buffer(MAX_FRAME_BYTES).capacity() <= 2 * INITIAL_FRAME_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn async_read_rejects_a_truncated_payload() {
+        let mut frame = MAX_FRAME_BYTES.to_be_bytes().to_vec();
+        frame.extend_from_slice(b"only a few bytes");
+
+        let error = read_frame_async(&mut frame.as_slice())
+            .await
+            .expect_err("must reject");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
