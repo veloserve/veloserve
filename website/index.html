@@ -33,6 +33,7 @@
             </a>
             <div class="nav-links">
                 <a href="#features">Features</a>
+                <a href="/demo">Demo</a>
                 <a href="#install">Install</a>
                 <a href="#downloads">Downloads</a>
                 <a href="https://docs.veloserve.io" class="nav-link">Docs</a>
@@ -268,7 +269,7 @@
                 <div class="feature-card">
                     <div class="feature-icon">☁️</div>
                     <h3>Try It Online</h3>
-                    <p><a href="/demo">Run VeloServe with PHP in your browser tab</a>. No account and nothing to install. To work on the code, open it in Ona or GitHub Codespaces.</p>
+                    <p><a href="/demo" style="color: var(--accent-dark); text-decoration: underline">Run VeloServe with PHP in your browser tab</a>. No account and nothing to install. To work on the code, open it in Ona or GitHub Codespaces.</p>
                 </div>
             </div>
         </div>
@@ -375,7 +376,13 @@ git clone https://github.com/veloserve/veloserve.git /tmp/veloserve-repo</code><
                 </div>
                 
                 <div class="tab-content" id="cloud">
-                    <p class="cloud-note">Only want to look around? <a href="/demo">Run VeloServe in your browser tab</a>, without an account. To work on the code, use one of these:</p>
+                    <div class="cloud-options" style="grid-template-columns: 1fr; margin-bottom: 20px">
+                        <a href="/demo" class="cloud-btn ona">
+                            <span class="cloud-icon">▶️</span>
+                            <span class="cloud-name">Try it in this tab</span>
+                            <span class="cloud-desc">VeloServe and PHP run in your browser, without an account</span>
+                        </a>
+                    </div>
                     <div class="cloud-options">
                         <a href="https://ona.com/#https://github.com/veloserve/veloserve" class="cloud-btn ona" target="_blank">
                             <span class="cloud-icon">☁️</span>
@@ -388,7 +395,7 @@ git clone https://github.com/veloserve/veloserve.git /tmp/veloserve-repo</code><
                             <span class="cloud-desc">GitHub's cloud IDE</span>
                         </a>
                     </div>
-                    <p class="cloud-note">Both options include Rust, PHP, and all dependencies pre-installed!</p>
+                    <p class="cloud-note">Ona and Codespaces are for working on the code. They include Rust, PHP and all dependencies.</p>
                 </div>
             </div>
         </div>
