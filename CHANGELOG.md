@@ -19,10 +19,6 @@
   were never removed from memory. Headers, keys and tags now count towards
   `[cache] memory_limit` as well. Purging by tag also reaches pages that were
   loaded from the disk or Redis cache.
-- **`veloserve start --root <dir> --listen <address>` works.** It is the first
-  command in the README and the installer, but failed with an error. It serves one
-  directory without a configuration file. `--config` is now also accepted after
-  the command, as in `veloserve config test --config <file>`.
 - **PHP responses arrive complete** (#77). In CGI and socket mode, most headers
   set by PHP were dropped, and images, archives and other files sent by PHP were
   damaged. Pages that are compressed, or that vary on a header missing from the
@@ -43,6 +39,10 @@
   `config reload` depend on it and never found a running server before.
 - cPanel: an invalid configuration is no longer applied by restarting the
   server, which took it down. The WHM editor reports it instead.
+- **`veloserve start --root <dir> --listen <address>` works.** It is the first
+  command in the README and the installer, but failed with an error. It serves one
+  directory without a configuration file. `--config` is now also accepted after
+  the command, as in `veloserve config test --config <file>`.
 - An invalid `listen` address is now reported by `veloserve config validate`.
 - `GET /api/v1/metrics` now reports the real number of requests served since process start in `requests_total`. It was previously hardcoded to `0`, so the field was structurally always wrong.
 - **HTTP/2 is now actually negotiated on HTTPS connections.** It was advertised
