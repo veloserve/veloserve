@@ -212,8 +212,8 @@ veloserve cache stats
 # Config validation
 veloserve config test --config /etc/veloserve/veloserve.toml
 
-# PHP info
-veloserve php info
+# PHP version
+php-cgi -v
 
 # Network listeners
 ss -tlnp | grep -E "80|443|8080"

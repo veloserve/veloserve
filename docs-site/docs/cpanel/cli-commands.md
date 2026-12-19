@@ -111,15 +111,9 @@ curl -s -H "$AUTH" -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=exam
 curl -s -H "$AUTH" -X POST "http://127.0.0.1:8080/api/v1/cache/purge?domain=example.com&path=/shop" | jq .
 ```
 
-## PHP Information
+## PHP Versions
 
 ```bash
-# Show PHP configuration
-veloserve php info
-
-# Test PHP execution
-veloserve php test
-
 # Find installed EA-PHP versions
 ls /opt/cpanel/ea-php*/root/usr/bin/php-cgi
 ```
