@@ -193,6 +193,12 @@ The WordPress admin bar exposes a `VeloServe` dropdown with:
 
 ## VeloServe API endpoints used by the plugin
 
+All of these require the plugin's **API Token** setting to match the server's
+one of the server's `[api] tokens` (or `VELOSERVE_API_TOKEN`) — the plugin sends it as
+`Authorization: Bearer <token>`. If the token is empty or wrong the server
+answers `401`, and if the server has no token configured at all it answers `503`;
+either way the plugin reports the API call as failed.
+
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/api/v1/status` | `GET` | Detect VeloServe runtime and health |

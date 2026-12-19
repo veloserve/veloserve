@@ -18,6 +18,7 @@ use std::process::exit;
 
 mod pool;
 mod protocol;
+mod sandbox;
 mod server;
 mod worker;
 
@@ -35,6 +36,9 @@ fn print_usage() {
     eprintln!("Options:");
     eprintln!("  -s, --socket <PATH|ADDR>  Socket path (Unix) or address:port (TCP)");
     eprintln!("                            [default: {}]", DEFAULT_SOCKET);
+    eprintln!("      --docroot <PATH>      Allow executing PHP under PATH. Repeatable.");
+    eprintln!("                            Required: with none set, every Execute");
+    eprintln!("                            request is refused.");
     eprintln!("  -u, --user <USER>         Run as specific user (cPanel username)");
     eprintln!(
         "  -w, --workers <N>         Number of PHP workers [default: {}]",
@@ -57,10 +61,15 @@ fn print_usage() {
     eprintln!("  4. System:        /usr/bin/php-cgi");
     eprintln!();
     eprintln!("Examples:");
-    eprintln!("  vephp                                         # Auto-detect PHP, default socket");
-    eprintln!("  vephp -s /run/veloserve/php.sock -w 16        # 16 workers");
-    eprintln!("  vephp -u cpaneluser -s /run/veloserve/u.sock  # Per-user isolation");
-    eprintln!("  vephp --php /opt/cpanel/ea-php83/root/usr/bin/php-cgi");
+    eprintln!("  vephp --docroot /var/www                      # Auto-detect PHP, default socket");
+    eprintln!("  vephp --docroot /var/www -w 16                # 16 workers");
+    eprintln!("  vephp --docroot /home/u/public_html -u u      # Per-user isolation");
+    eprintln!("  vephp --docroot /var/www --php /opt/cpanel/ea-php83/root/usr/bin/php-cgi");
+    eprintln!();
+    eprintln!("Security:");
+    eprintln!("  The socket is created mode 0660 (owner and group only). Add the user");
+    eprintln!("  VeloServe runs as to the socket's group; do NOT widen it to 0666, which");
+    eprintln!("  lets any local user execute PHP through this worker.");
 }
 
 fn print_version() {
@@ -71,6 +80,12 @@ fn print_version() {
 
 pub struct Config {
     pub socket: String,
+    /// Directories vephp is allowed to execute PHP out of.
+    ///
+    /// Empty means no execution is permitted at all — the socket is reachable
+    /// by other local users, so an unconfigured worker fails closed rather
+    /// than running whatever path a caller names.
+    pub doc_roots: Vec<PathBuf>,
     pub user: Option<String>,
     pub workers: usize,
     pub memory_limit: String,
@@ -86,6 +101,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             socket: DEFAULT_SOCKET.to_string(),
+            doc_roots: Vec::new(),
             user: None,
             workers: DEFAULT_WORKERS,
             memory_limit: "256M".to_string(),
@@ -154,6 +170,12 @@ fn parse_args() -> Config {
                 i += 1;
                 if i < args.len() {
                     config.socket = args[i].clone();
+                }
+            }
+            "--docroot" => {
+                i += 1;
+                if i < args.len() {
+                    config.doc_roots.push(PathBuf::from(&args[i]));
                 }
             }
             "-u" | "--user" => {
@@ -263,5 +285,10 @@ mod tests {
         assert_eq!(config.workers, DEFAULT_WORKERS);
         assert_eq!(config.memory_limit, "256M");
         assert_eq!(config.max_execution_time, 30);
+    }
+
+    #[test]
+    fn default_config_allows_no_document_root() {
+        assert!(Config::default().doc_roots.is_empty());
     }
 }

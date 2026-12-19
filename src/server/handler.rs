@@ -14,7 +14,9 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE, WWW_AUTHENTICATE,
+};
 use hyper::http::{HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use once_cell::sync::Lazy;
@@ -243,10 +245,25 @@ impl RequestHandler {
         // === NGINX/APACHE-STYLE REQUEST PROCESSING ===
 
         // Step 1: Try the exact URI as a file
-        let file_path = self.resolve_path(&doc_root, &path);
+        let Some(file_path) = self.resolve_path(&doc_root, &path) else {
+            let response = self.forbidden("Path is outside the document root")?;
+            return self
+                .finalize_response(response, cache_context.as_ref(), &method)
+                .await;
+        };
 
-        if file_path.is_file() {
+        // A hidden file is treated as if it did not exist, so the steps below
+        // answer with the application's own 404 page where there is one.
+        let hidden = is_hidden_path(&normalize_request_path(&path));
+
+        if !hidden && file_path.is_file() {
             // Exact file exists
+            if is_unsupported_php_source(&file_path) {
+                let response = self.forbidden("PHP source is not served")?;
+                return self
+                    .finalize_response(response, cache_context.as_ref(), &method)
+                    .await;
+            }
             if self.is_php_file(&file_path) {
                 // PHP file - execute it
                 let response = self
@@ -265,10 +282,13 @@ impl RequestHandler {
         }
 
         // Step 2: If directory, try index files (like DirectoryIndex in Apache)
-        if file_path.is_dir() {
+        if !hidden && file_path.is_dir() {
             for index in &index_files {
                 let index_path = file_path.join(index);
-                if index_path.is_file() {
+                // The directory passed the containment check, but the index
+                // file inside it can still be a symlink pointing out of the
+                // document root.
+                if index_path.is_file() && is_within_doc_root(&doc_root, &index_path) {
                     let index_uri = format!("{}/{}", path.trim_end_matches('/'), index);
 
                     if self.is_php_file(&index_path) {
@@ -295,7 +315,12 @@ impl RequestHandler {
 
         // Step 3: Check for PHP file with PATH_INFO
         // This handles URLs like /index.php/page/1 or /blog.php/post/hello
-        if let Some(php_info) = self.resolve_php_path_info(&doc_root, &path) {
+        let path_info = if hidden {
+            None
+        } else {
+            self.resolve_php_path_info(&doc_root, &path)
+        };
+        if let Some(php_info) = path_info {
             let response = self
                 .execute_php(
                     req_parts,
@@ -316,7 +341,7 @@ impl RequestHandler {
         if self.php_pool.is_available() {
             // Try /index.php with the original URI as PATH_INFO
             let front_controller = doc_root.join("index.php");
-            if front_controller.is_file() {
+            if front_controller.is_file() && is_within_doc_root(&doc_root, &front_controller) {
                 debug!(
                     "Using front controller pattern: index.php with PATH_INFO={}",
                     path
@@ -345,9 +370,7 @@ impl RequestHandler {
 
     /// Check if a file is a PHP file
     fn is_php_file(&self, path: &Path) -> bool {
-        path.extension()
-            .map(|ext| ext.to_str().unwrap_or("").to_lowercase() == "php")
-            .unwrap_or(false)
+        crate::php::is_php_script(path)
     }
 
     /// Resolve PHP path with PATH_INFO support
@@ -369,7 +392,9 @@ impl RequestHandler {
 
             // Check if this accumulated path is a PHP file
             if part.ends_with(".php") || part.contains(".php") {
-                let script_path = self.resolve_path(doc_root, &accumulated_path);
+                // Bail out of PATH_INFO resolution entirely rather than trying
+                // a longer prefix of the same untrusted path.
+                let script_path = self.resolve_path(doc_root, &accumulated_path)?;
                 if script_path.is_file() && self.is_php_file(&script_path) {
                     // Found a PHP file - rest is PATH_INFO
                     let path_info = if i + 1 < parts.len() {
@@ -634,12 +659,21 @@ impl RequestHandler {
     }
 
     /// Handle API requests
+    ///
+    /// Every route here is privileged — purging caches, queueing crawls,
+    /// registering sites, and reading back the server configuration — and the
+    /// control API shares the public listener with customer sites, so the
+    /// credential is checked before any route is dispatched.
     async fn handle_api(
         &self,
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
         let path = req.uri().path().to_string();
         let method = req.method().clone();
+
+        if let Err(rejection) = self.authorize_api_request(req.headers()) {
+            return self.api_auth_response(&method, &path, rejection);
+        }
 
         if method == Method::GET && path == "/api/v1/status" {
             return self.api_status();
@@ -962,7 +996,8 @@ impl RequestHandler {
         req: Request<hyper::body::Incoming>,
     ) -> Result<Response<Full<Bytes>>> {
         let body = req.into_body().collect().await?.to_bytes();
-        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
+        let payload: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
         let node_id = payload
             .get("site_url")
             .and_then(|v| v.as_str())
@@ -976,8 +1011,9 @@ impl RequestHandler {
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|d| {
-                chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos())
-                    .map(|dt: chrono::DateTime<chrono::Utc>| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos()).map(
+                    |dt: chrono::DateTime<chrono::Utc>| dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+                )
             })
             .unwrap_or_else(|| "1970-01-01 00:00:00".to_string());
         self.json_response(serde_json::json!({
@@ -1042,21 +1078,22 @@ impl RequestHandler {
         (PathBuf::from("/var/www/html"), None)
     }
 
-    /// Resolve path to file system path (with security checks)
-    fn resolve_path(&self, doc_root: &Path, path: &str) -> PathBuf {
-        let clean_path = path.trim_start_matches('/');
-        let decoded = percent_encoding::percent_decode_str(clean_path)
-            .decode_utf8_lossy()
-            .to_string();
+    /// Resolve a request path to a file system path inside `doc_root`.
+    ///
+    /// Returns `None` when the request cannot be mapped into the document root,
+    /// in which case the caller must not serve or execute anything.
+    fn resolve_path(&self, doc_root: &Path, path: &str) -> Option<PathBuf> {
+        let resolved = doc_root.join(normalize_request_path(path));
 
-        // Security: prevent directory traversal
-        let path = PathBuf::from(&decoded);
-        let normalized: PathBuf = path
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::ParentDir))
-            .collect();
-
-        doc_root.join(normalized)
+        if is_within_doc_root(doc_root, &resolved) {
+            Some(resolved)
+        } else {
+            warn!(
+                "Refusing request escaping document root: uri={}, doc_root={:?}",
+                path, doc_root
+            );
+            None
+        }
     }
 
     /// Generate cache key for request
@@ -1587,6 +1624,71 @@ impl RequestHandler {
             .map_err(|e| anyhow!("Failed to build response: {}", e))
     }
 
+    /// Check the control-API credential on an `/api/v1/*` request
+    ///
+    /// Fails closed: with no token configured there is no credential a caller
+    /// could present, so every request is refused rather than served anonymously.
+    fn authorize_api_request(&self, headers: &HeaderMap) -> Result<(), ApiAuthRejection> {
+        let presented = bearer_token(headers);
+
+        // Every configured token is compared, with no early exit, so the time
+        // taken does not reveal which token matched or how many are configured.
+        let mut configured = false;
+        let mut matched = false;
+        for expected in self.config.api.accepted_tokens() {
+            configured = true;
+            if let Some(presented) = presented {
+                matched |= constant_time_eq(presented.as_bytes(), expected.as_bytes());
+            }
+        }
+
+        if !configured {
+            return Err(ApiAuthRejection::NotConfigured);
+        }
+        if matched {
+            Ok(())
+        } else {
+            Err(ApiAuthRejection::Unauthorized)
+        }
+    }
+
+    /// Build the refusal for an unauthorized control-API request
+    fn api_auth_response(
+        &self,
+        method: &Method,
+        path: &str,
+        rejection: ApiAuthRejection,
+    ) -> Result<Response<Full<Bytes>>> {
+        match rejection {
+            ApiAuthRejection::NotConfigured => {
+                warn!(
+                    "refused {} {}: control API has no tokens configured (set [api] tokens or {})",
+                    method,
+                    path,
+                    crate::config::API_TOKEN_ENV_VAR
+                );
+                self.json_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "control API is disabled: no API tokens are configured on this server",
+                    None,
+                )
+            }
+            ApiAuthRejection::Unauthorized => {
+                warn!("refused {} {}: missing or invalid API token", method, path);
+                let mut response = self.json_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "control API requires a valid `Authorization: Bearer <token>` header",
+                    None,
+                )?;
+                response.headers_mut().insert(
+                    WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Bearer realm=\"veloserve-api\""),
+                );
+                Ok(response)
+            }
+        }
+    }
+
     fn json_error_response(
         &self,
         status: StatusCode,
@@ -1602,6 +1704,108 @@ impl RequestHandler {
         }
         self.json_response_with_status(status, payload)
     }
+}
+
+/// Percent-decode a request path and reduce it to a relative path that cannot
+/// escape the document root it is joined onto.
+///
+/// Only `Component::Normal` segments survive. That drops `..` (traversal), `.`,
+/// and — the part that matters most — a root component, because `Path::join`
+/// with an absolute path throws the document root away entirely. Decoding
+/// happens before normalization, so `%2f` and `%2e%2e` are treated exactly like
+/// a literal `/` and `..`.
+fn normalize_request_path(path: &str) -> PathBuf {
+    let decoded = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .to_string();
+
+    PathBuf::from(&decoded)
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a normalized request path names a hidden file or a file in a hidden
+/// directory: `.env`, `.git/config`, `.htaccess` and the like.
+///
+/// They hold passwords and source code, and end up in document roots all the
+/// time. `/.well-known/` is the one hidden directory meant for the public
+/// (RFC 8615); certificate authorities read it.
+fn is_hidden_path(path: &Path) -> bool {
+    path.components().enumerate().any(|(i, component)| {
+        let name = component.as_os_str();
+        name.as_encoded_bytes().starts_with(b".") && !(i == 0 && name == ".well-known")
+    })
+}
+
+/// PHP files VeloServe does not run. Apache setups do run or hide them, so
+/// sending them as a download would publish their source.
+fn is_unsupported_php_source(path: &Path) -> bool {
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    ["php3", "php4", "php5", "php7", "php8", "phps"]
+        .iter()
+        .any(|name| extension.eq_ignore_ascii_case(name))
+}
+
+/// Verify that a resolved path really lives inside `doc_root` on disk.
+///
+/// `normalize_request_path` already guarantees containment lexically;
+/// canonicalizing covers the one case it cannot see, a symlink under the
+/// document root pointing out of it — on shared hosting, at another tenant.
+fn is_within_doc_root(doc_root: &Path, resolved: &Path) -> bool {
+    let real_target = match std::fs::canonicalize(resolved) {
+        Ok(target) => target,
+        // Nothing on disk to serve or execute, so there is nothing to leak;
+        // the lexical normalization above is all this path needs.
+        Err(_) => return true,
+    };
+
+    match std::fs::canonicalize(doc_root) {
+        Ok(real_root) => real_target.starts_with(&real_root),
+        // The document root itself cannot be resolved - refuse rather than
+        // guess at what the target is relative to.
+        Err(_) => false,
+    }
+}
+
+/// Why a control-API request was refused
+enum ApiAuthRejection {
+    /// No token is configured, so the control API is unusable by anyone
+    NotConfigured,
+    /// A token is configured, but the request did not present a matching one
+    Unauthorized,
+}
+
+/// Extract the credential from an `Authorization: Bearer <token>` header
+///
+/// The WordPress plugin already sends this shape, so the server is meeting a
+/// contract its clients implement rather than defining a new one.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Compare two secrets without leaking their common prefix through timing
+///
+/// Length is compared eagerly — that only reveals how long the token is, which
+/// an attacker gains nothing from — but equal-length candidates are always
+/// compared in full.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 fn normalize_domain(raw: &str) -> Result<String> {
@@ -1685,4 +1889,186 @@ fn now_epoch_secs() -> u64 {
 
 fn generate_request_id() -> String {
     format!("inv-{}", now_epoch_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with_authorization(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn bearer_token_reads_the_credential() {
+        let headers = headers_with_authorization("Bearer s3cret");
+        assert_eq!(bearer_token(&headers), Some("s3cret"));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        // curl, WordPress and hand-written clients all disagree on casing.
+        for value in ["bearer s3cret", "BEARER s3cret", "BeArEr s3cret"] {
+            assert_eq!(
+                bearer_token(&headers_with_authorization(value)),
+                Some("s3cret")
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_token_rejects_other_schemes_and_empty_credentials() {
+        for value in ["Basic s3cret", "s3cret", "Bearer", "Bearer    "] {
+            assert_eq!(
+                bearer_token(&headers_with_authorization(value)),
+                None,
+                "value: {:?}",
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn missing_authorization_header_yields_no_token() {
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_secrets() {
+        assert!(constant_time_eq(b"s3cret", b"s3cret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"s3cret", b"s3crat"));
+        // A correct prefix must not pass.
+        assert!(!constant_time_eq(b"s3cret", b"s3cre"));
+        assert!(!constant_time_eq(b"s3cre", b"s3cret"));
+    }
+
+    // --- document-root containment (#37) ---
+    #[test]
+    fn normalizes_ordinary_paths() {
+        assert_eq!(
+            normalize_request_path("/index.html"),
+            PathBuf::from("index.html")
+        );
+        assert_eq!(
+            normalize_request_path("/blog/post/index.php"),
+            PathBuf::from("blog/post/index.php")
+        );
+        assert_eq!(
+            normalize_request_path("/my%20file.txt"),
+            PathBuf::from("my file.txt")
+        );
+        assert_eq!(normalize_request_path("/"), PathBuf::new());
+    }
+
+    #[test]
+    fn hidden_paths_are_recognized_after_decoding() {
+        let hidden = |path: &str| is_hidden_path(&normalize_request_path(path));
+
+        for path in [
+            "/.env",
+            "/%2eenv",
+            "/.git/config",
+            "/shop/.git/HEAD",
+            "/%2Fshop%2F.env",
+            "/.well-known/.secret",
+            "/shop/.well-known/x",
+            "/...",
+        ] {
+            assert!(hidden(path), "{}", path);
+        }
+        for path in [
+            "/",
+            "/a.b/c.env",
+            "/./index.html",
+            "/shop/../index.html",
+            "/.well-known/acme-challenge/token",
+        ] {
+            assert!(!hidden(path), "{}", path);
+        }
+    }
+
+    #[test]
+    fn strips_traversal_segments() {
+        assert_eq!(
+            normalize_request_path("/../../etc/passwd"),
+            PathBuf::from("etc/passwd")
+        );
+        assert_eq!(
+            normalize_request_path("/a/../../b/./c"),
+            PathBuf::from("a/b/c")
+        );
+        assert_eq!(
+            normalize_request_path("/%2e%2e/%2e%2e/etc/passwd"),
+            PathBuf::from("etc/passwd")
+        );
+    }
+
+    /// The regression this whole change exists for: an encoded separator used
+    /// to survive the leading-slash trim, decode into a root component, and
+    /// make `Path::join` discard the document root.
+    #[test]
+    fn encoded_separators_cannot_produce_an_absolute_path() {
+        let doc_root = Path::new("/home/alice/public_html");
+
+        for uri in [
+            "/%2Fetc%2Fpasswd",
+            "/%2fhome%2fbob%2fpublic_html%2fwp-config.php",
+            "//etc/passwd",
+        ] {
+            let normalized = normalize_request_path(uri);
+            assert!(
+                normalized.is_relative(),
+                "{} normalized to an absolute path: {:?}",
+                uri,
+                normalized
+            );
+            assert!(
+                doc_root.join(&normalized).starts_with(doc_root),
+                "{} escaped the document root",
+                uri
+            );
+        }
+    }
+
+    #[test]
+    fn containment_allows_files_under_the_doc_root() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+        let nested = doc_root.path().join("assets");
+        std::fs::create_dir(&nested).expect("create nested dir");
+        std::fs::write(nested.join("app.css"), "body{}").expect("write file");
+
+        assert!(is_within_doc_root(doc_root.path(), doc_root.path()));
+        assert!(is_within_doc_root(doc_root.path(), &nested.join("app.css")));
+    }
+
+    #[test]
+    fn containment_allows_paths_that_do_not_exist() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+
+        // A 404 is the caller's job; nothing is on disk to leak here.
+        assert!(is_within_doc_root(
+            doc_root.path(),
+            &doc_root.path().join("missing.html")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn containment_rejects_symlinks_leaving_the_doc_root() {
+        let doc_root = tempfile::tempdir().expect("create doc root");
+        let outside = tempfile::tempdir().expect("create outside dir");
+        std::fs::write(outside.path().join("wp-config.php"), "<?php $pw = 'x';")
+            .expect("write secret");
+
+        let link = doc_root.path().join("escape");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("create symlink");
+
+        assert!(!is_within_doc_root(
+            doc_root.path(),
+            &link.join("wp-config.php")
+        ));
+    }
 }

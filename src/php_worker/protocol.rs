@@ -2,9 +2,68 @@
 //!
 //! Defines the protocol between VeloServe and veloserve-php workers.
 //! Uses bincode for efficient binary serialization.
+//!
+//! # Wire format
+//!
+//! Every message in both directions is a frame: a 4-byte big-endian length
+//! followed by exactly that many bytes of bincode payload. Framing is what
+//! makes a message boundary knowable — without it a reader cannot tell a
+//! complete message from a short read, and anything larger than the read
+//! buffer is silently truncated into a deserialization error.
 
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
+
+/// Largest frame accepted in either direction.
+///
+/// A caller on the socket is untrusted, so the declared length is a memory
+/// allocation request from a stranger and has to be bounded before it is
+/// honoured.
+pub const MAX_FRAME_BYTES: u32 = 8 * 1024 * 1024;
+
+/// Read one length-prefixed frame.
+///
+/// Returns `Ok(None)` when the peer closed the connection before sending
+/// anything, which is an ordinary way for a connection to end rather than an
+/// error.
+pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut length_bytes = [0u8; 4];
+    match reader.read_exact(&mut length_bytes) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+
+    let length = u32::from_be_bytes(length_bytes);
+    if length == 0 || length > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {length} outside 1..={MAX_FRAME_BYTES}"),
+        ));
+    }
+
+    let mut payload = vec![0u8; length as usize];
+    reader.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
+/// Write one length-prefixed frame.
+pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(payload.len())
+        .ok()
+        .filter(|len| *len <= MAX_FRAME_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("frame of {} bytes exceeds {MAX_FRAME_BYTES}", payload.len()),
+            )
+        })?;
+
+    writer.write_all(&length.to_be_bytes())?;
+    writer.write_all(payload)?;
+    writer.flush()
+}
 
 /// Types of PHP requests
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -154,5 +213,85 @@ impl PhpResponse {
     pub fn with_status(mut self, code: u16) -> Self {
         self.status_code = code;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_a_frame() {
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, b"payload").expect("write");
+
+        let read = read_frame(&mut buffer.as_slice()).expect("read");
+        assert_eq!(read.as_deref(), Some(&b"payload"[..]));
+    }
+
+    #[test]
+    fn round_trips_a_request_larger_than_the_old_64_kib_buffer() {
+        let mut request = PhpRequest::execute(PathBuf::from("/var/www/index.php"));
+        request.body = vec![b'x'; 200_000];
+        let encoded = bincode::serialize(&request).expect("serialize");
+        assert!(encoded.len() > 65536);
+
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, &encoded).expect("write");
+
+        let read = read_frame(&mut buffer.as_slice())
+            .expect("read")
+            .expect("frame present");
+        let decoded: PhpRequest = bincode::deserialize(&read).expect("deserialize");
+        assert_eq!(decoded.body.len(), 200_000);
+    }
+
+    #[test]
+    fn reads_two_frames_from_one_stream() {
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, b"first").expect("write");
+        write_frame(&mut buffer, b"second").expect("write");
+
+        let mut reader = buffer.as_slice();
+        assert_eq!(
+            read_frame(&mut reader).expect("read").as_deref(),
+            Some(&b"first"[..])
+        );
+        assert_eq!(
+            read_frame(&mut reader).expect("read").as_deref(),
+            Some(&b"second"[..])
+        );
+        assert_eq!(read_frame(&mut reader).expect("read"), None);
+    }
+
+    #[test]
+    fn reports_a_clean_close_as_no_frame() {
+        assert_eq!(read_frame(&mut [].as_slice()).expect("read"), None);
+    }
+
+    #[test]
+    fn rejects_a_length_beyond_the_cap_without_allocating() {
+        let mut frame = (MAX_FRAME_BYTES + 1).to_be_bytes().to_vec();
+        frame.extend_from_slice(b"nowhere near that long");
+
+        let error = read_frame(&mut frame.as_slice()).expect_err("must reject");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_a_zero_length_frame() {
+        let frame = 0u32.to_be_bytes().to_vec();
+
+        let error = read_frame(&mut frame.as_slice()).expect_err("must reject");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_a_truncated_payload_instead_of_accepting_a_short_read() {
+        let mut frame = 64u32.to_be_bytes().to_vec();
+        frame.extend_from_slice(b"only a few bytes");
+
+        let error = read_frame(&mut frame.as_slice()).expect_err("must reject");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

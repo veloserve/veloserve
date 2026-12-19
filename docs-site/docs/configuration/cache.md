@@ -117,6 +117,12 @@ The `exclude` list supports exact matches and prefix rules with `*`.
 
 ## Cache Management API
 
+Every route below requires `Authorization: Bearer <token>`, where the token comes
+from `[api] tokens` in `veloserve.toml` or the `VELOSERVE_API_TOKEN`
+environment variable. The control API shares the public listener with your sites,
+so it stays refused (`503`) until a token is configured; requests with a missing
+or wrong token get `401`.
+
 ```bash
 # Server status
 GET /api/v1/status

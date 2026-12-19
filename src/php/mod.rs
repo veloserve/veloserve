@@ -180,7 +180,7 @@ impl PhpPool {
                     self.available.store(true, Ordering::SeqCst);
                 } else {
                     warn!(
-                        "vephp socket not found at {}. Start vephp first: vephp -s {}",
+                        "vephp socket not found at {}. Start vephp first: vephp -s {} --docroot <document root>",
                         socket_path, socket_path
                     );
                     self.available.store(false, Ordering::SeqCst);
@@ -722,6 +722,13 @@ impl PhpPool {
                 .map_err(|e| anyhow!(e))
         }
     }
+}
+
+/// Whether VeloServe and vephp run this file: `.php` or `.phtml`.
+pub fn is_php_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("php") || ext.eq_ignore_ascii_case("phtml"))
 }
 
 /// Find PHP binary on the system.

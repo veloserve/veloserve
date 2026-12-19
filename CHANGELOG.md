@@ -1,5 +1,80 @@
 # Changelog
 
+## 1.0.7 - 2026-12-19
+
+Security fixes only. **Everyone should upgrade:** all earlier releases let anyone
+read files outside the website's folder and use the control API without a token.
+
+**Before you upgrade**
+
+- The control API and the WordPress plugin need a token now. Set `[api] tokens` or
+  `VELOSERVE_API_TOKEN`, and the same token in the plugin. Websites themselves keep
+  working without it.
+- If you run `vephp`, start it with `--docroot` and add the user VeloServe runs as
+  to the group of the socket.
+
+**After you upgrade**
+
+- Treat passwords and keys in files the server could read as known to others, above
+  all `.env`, `.git` and `wp-config.php`, and change them.
+
+### Security
+
+- Fixed a path traversal that let any unauthenticated request read **and execute** files outside the virtual host's document root. `resolve_path` stripped the leading `/` before percent-decoding, so an encoded separator (`/%2Fetc%2Fpasswd`) decoded into a root component afterwards and `Path::join` discarded the document root entirely. On shared hosting that meant reading — and, for a `.php` target, running — another tenant's files. Request paths are now decoded first and reduced to their normal components only, and the resolved path is checked against the canonicalized document root before anything is served or executed.
+- As part of that check, a symlink under the document root that points outside it is no longer followed; such a request now returns 403 instead of serving the target.
+- The same check now covers directory index files and the front-controller `index.php`, so a symlinked `index.html` inside a directory under the root can no longer point at another tenant's file.
+
+- **Hidden files are no longer served.** Anyone could download `.env`,
+  `.git/config`, `.htaccess` and other files starting with a dot from a document
+  root. VeloServe now treats them, and everything in hidden folders, as not
+  found. `/.well-known/` stays available. **If such a file was in a document root
+  before, treat its passwords and keys as known to others and change them.**
+- **PHP source code is no longer sent to visitors.** `.phtml` files are now run as
+  PHP, as Apache does. Files ending in `.phps` or in an old version number, such
+  as `.php5`, are refused.
+- Pages cached on disk or in Redis by an earlier release are ignored, because they
+  can contain pages from outside a document root.
+- The TLS library is updated; the old version had known vulnerabilities.
+
+### VeloServe server
+
+- **Security: the `/api/v1/*` control API now requires a bearer token.** It was
+  routed on path prefix alone and dispatched all eight of its routes without
+  checking any credential, on the same public listener that serves customer
+  sites. A bare `GET https://any-site/api/v1/cache/purge` from anywhere on the
+  internet dropped the entire shared cache for every tenant on the box; `warm`
+  let an anonymous caller queue arbitrary crawls, `wordpress/register` let anyone
+  register a site, and `status` / `cache/config` handed out the server
+  configuration (including `redis_url`) to whoever asked.
+- Tokens are read from `[api] tokens` — the block the WHM plugin has been writing
+  since 1.0.6 and the server never read — so tokens already issued in *WHM →
+  VeloServe → Settings* start working with no migration. `VELOSERVE_API_TOKEN` is
+  accepted alongside that list for standalone deployments that would rather not
+  put the secret in a config file. Presented tokens are compared in constant time
+  against every configured token.
+- **Breaking for unconfigured servers, deliberately:** with no token configured
+  anywhere the control API refuses every request with `503` rather than serving
+  it anonymously, and logs a warning at startup. A request with a missing or
+  wrong token gets `401` with `WWW-Authenticate: Bearer`. `/health`, `/healthz`
+  and all site content are unaffected.
+- The WordPress plugin already sent `Authorization: Bearer <api_token>`, so
+  filling in its existing **API Token** setting is all that is needed on that
+  side. `veloserve cache warm` gained `--api-token` and falls back to
+  `VELOSERVE_API_TOKEN`.
+
+### vephp worker (security)
+
+The `vephp` Unix socket was an unauthenticated "execute this file" service reachable by every local user. On the shared-hosting and cPanel deployments it targets, every tenant is a local user, so this was a cross-tenant privilege escalation. Anyone running `vephp` should upgrade.
+
+- Socket is now created mode **0660** instead of 0666, so only the owner and the socket's group can connect. **Operators must add the user VeloServe runs as to that group.**
+- Added `--docroot <PATH>` (repeatable). `script_path` from a request is now canonicalized and must resolve to a regular `.php` file inside a configured document root; `..` traversal and symlinks pointing out of a root are refused. With no `--docroot` set, `vephp` starts, warns, and refuses every Execute request rather than running whatever path a caller names.
+- Request environment is now allowlisted to CGI/1.1 variables plus `HTTP_*`. Previously every caller-supplied `server_vars` entry was passed through, so `LD_PRELOAD`, `PHPRC` or `PHP_INI_SCAN_DIR` could run the caller's code as the `vephp` user. `HTTP_PROXY` is dropped as well (httpoxy, CVE-2016-5385).
+- Both directions of the socket protocol are now length-prefixed frames (4-byte big-endian length, 8 MiB cap). The previous single 64 KiB read truncated any larger request into a deserialization error and could accept a short read as a complete message.
+- Connections now carry a 30-second read/write timeout, so a caller cannot hold serving threads open indefinitely.
+- php-cgi runs the file named by `SCRIPT_FILENAME` in CGI mode, not its argv path, so vephp now sets `SCRIPT_FILENAME` to the validated script itself; a caller-supplied value can no longer redirect execution outside the document roots.
+
+---
+
 ## 1.0.6 - 2026-03-08
 
 Fixes for WHM plugin visibility, API token creation, and WordPress plugin registration so Plugin + VeloServe work end-to-end on cPanel.

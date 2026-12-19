@@ -60,6 +60,10 @@ pub enum CacheCommand {
         /// Internal API base URL
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         api: String,
+
+        /// Control API bearer token (defaults to $VELOSERVE_API_TOKEN)
+        #[arg(long)]
+        api_token: Option<String>,
     },
 }
 
@@ -126,6 +130,7 @@ pub async fn handle_cache_command(cmd: CacheCommand) -> Result<()> {
             domain,
             deterministic,
             api,
+            api_token,
         } => {
             let mut targets = url;
             if let Some(file) = urls {
@@ -143,8 +148,21 @@ pub async fn handle_cache_command(cmd: CacheCommand) -> Result<()> {
             } else {
                 None
             };
-            let response =
-                trigger_cache_warm_api(&api, &targets, domain.as_deref(), strategy).await?;
+            let token = resolve_cli_api_token(api_token);
+            if token.is_none() {
+                println!(
+                    "No API token provided; pass --api-token or export {}.",
+                    crate::config::API_TOKEN_ENV_VAR
+                );
+            }
+            let response = trigger_cache_warm_api(
+                &api,
+                &targets,
+                domain.as_deref(),
+                strategy,
+                token.as_deref(),
+            )
+            .await?;
             println!("Warm request accepted:");
             println!("{}", serde_json::to_string_pretty(&response)?);
         }
@@ -205,6 +223,15 @@ pub fn handle_config_command(config_path: &Path, cmd: ConfigCommand) -> Result<(
             println!("  workers: {}", config.server.workers);
             println!("  max_connections: {}", config.server.max_connections);
 
+            println!("\n[api]");
+            // Count only — the tokens themselves must not reach a terminal or log.
+            let token_count = config.api.accepted_tokens().count();
+            if token_count == 0 {
+                println!("  control API: disabled (no tokens configured)");
+            } else {
+                println!("  control API: enabled ({} token(s) accepted)", token_count);
+            }
+
             println!("\n[php]");
             println!("  enabled: {}", config.php.enable);
             println!("  version: {}", config.php.version);
@@ -250,6 +277,12 @@ workers = "auto"
 max_connections = 10000
 keepalive_timeout = 75
 request_timeout = 60
+
+# Bearer tokens for the /api/v1/* control API. Without at least one the control
+# API refuses every request. On cPanel the WHM plugin manages this list; prefer
+# exporting VELOSERVE_API_TOKEN over writing the secret into this file.
+# [api]
+# tokens = ["replace-with-a-generated-secret"]
 
 [php]
 enable = true
@@ -454,11 +487,19 @@ fn read_warm_urls_from_file(file_path: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Control API token for a CLI call: the flag wins, then the environment
+fn resolve_cli_api_token(flag: Option<String>) -> Option<String> {
+    flag.or_else(|| std::env::var(crate::config::API_TOKEN_ENV_VAR).ok())
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
 async fn trigger_cache_warm_api(
     api_base: &str,
     urls: &[String],
     domain: Option<&str>,
     strategy: Option<&str>,
+    api_token: Option<&str>,
 ) -> Result<serde_json::Value> {
     let endpoint = format!("{}/api/v1/cache/warm", api_base.trim_end_matches('/'));
     let payload = json!({
@@ -470,11 +511,14 @@ async fn trigger_cache_warm_api(
 
     let connector = HttpConnector::new();
     let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
-    let request = Request::builder()
+    let mut builder = Request::builder()
         .method(Method::POST)
         .uri(endpoint)
-        .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::from(payload.to_string())))?;
+        .header("Content-Type", "application/json");
+    if let Some(token) = api_token {
+        builder = builder.header("Authorization", format!("Bearer {}", token));
+    }
+    let request = builder.body(Full::new(Bytes::from(payload.to_string())))?;
     let response = client.request(request).await?;
     let status = response.status();
     let bytes = response.into_body().collect().await?.to_bytes();

@@ -54,10 +54,15 @@ jobs:
           fi
 
       - name: Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --locked --all-targets
 
-      - name: Integration test (HTTP methods)
-        run: cargo test --test http_methods
+      # The skipped tests fail since before 1.0.6 (Apache import, fixed in #41
+      # for 1.1.0). This branch takes security fixes only.
+      - name: Test
+        run: >
+          cargo test --locked --
+          --skip apache_compat::tests::test_parse_simple_vhost
+          --skip apache_compat::tests::test_parse_ssl_vhost
 
   security:
     name: Dependency Audit

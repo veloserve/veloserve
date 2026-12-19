@@ -46,6 +46,17 @@ server_header = "VeloServe"
 # error_log = "/var/log/veloserve/error.log"
 
 # -----------------------------------------------------------------------------
+# Control API Settings
+# -----------------------------------------------------------------------------
+# The /api/v1/* control API answers on the listener above and can purge every
+# site's cache, so it refuses all requests until at least one bearer token is
+# configured. On cPanel the WHM plugin writes and reloads this block when an
+# operator creates or revokes a token; VELOSERVE_API_TOKEN adds one more without
+# writing the secret to disk.
+# [api]
+# tokens = ["a-generated-secret"]
+
+# -----------------------------------------------------------------------------
 # TLS/HTTPS Settings
 # -----------------------------------------------------------------------------
 [tls]
@@ -146,7 +157,7 @@ memory_limit = "256M"
 # Redis connection (for redis backend)
 # redis_url = "redis://localhost:6379"
 # Redis keys are namespaced as:
-# veloserve:v1:entry:page:<host>:<path>:site:<site>:store:<store>:variant:<variant>
+# veloserve:v2:entry:page:<host>:<path>:site:<site>:store:<store>:variant:<variant>
 
 # Default TTL in seconds
 default_ttl = 3600
